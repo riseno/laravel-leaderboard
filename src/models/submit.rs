@@ -93,8 +93,9 @@ impl Leaderboard {
     ///
     /// [`UnknownBoard`](Error::UnknownBoard) for a board no provider defined;
     /// [`ScoreOutOfRange`](Error::ScoreOutOfRange) outside the board's bounds, for the amount on a
-    /// board that adds up; [`Invalid`](Error::Invalid) for metadata over 4 KB, a handle of a past
-    /// period, or `i64::MIN` on a board that decrements. Nothing is written then.
+    /// board that adds up; [`Invalid`](Error::Invalid) for a subscore outside the board's subscore
+    /// bounds, metadata over 4 KB, a handle of a past period, `i64::MIN` on a board that
+    /// decrements, or a total that would add up past `i64`. Nothing is written then.
     pub fn submit<M: HasScores>(&self, owner: &M, score: i64) -> PendingSubmit {
         PendingSubmit {
             board: self.clone(),
@@ -159,6 +160,20 @@ impl PendingSubmit {
             }
             .into());
         }
+        if board.subscore_min.is_some_and(|min| self.subscore < min)
+            || board.subscore_max.is_some_and(|max| self.subscore > max)
+        {
+            return Err(Error::invalid(
+                "That subscore isn't allowed on this leaderboard.",
+                format!(
+                    "the subscore {} is outside the board's subscore bounds ({}..={}): submit a subscore the board allows, or change its .subscore_min(..) and .subscore_max(..)",
+                    self.subscore,
+                    board.subscore_min.map_or(String::new(), |min| min.to_string()),
+                    board.subscore_max.map_or(String::new(), |max| max.to_string())
+                ),
+            )
+            .into());
+        }
         let size = serde_json::to_string(&self.metadata).map_or(usize::MAX, |json| json.len());
         if size > MOST_METADATA {
             return Err(Error::invalid(
@@ -199,6 +214,10 @@ impl PendingSubmit {
             updated_at: now,
         };
         let updates = updates(board.write_mode, board.sort);
+        let adds_up = matches!(
+            board.write_mode,
+            WriteMode::Increment | WriteMode::Decrement
+        );
         let written = laravel::resolve::<Written>().await?;
         let owner = &self.owner;
         let (record, committed) = db::transaction_with_attempts(
@@ -228,6 +247,11 @@ impl PendingSubmit {
                     .ok_or_else(|| {
                         laravel::Error::msg("the record wasn't there after its upsert")
                     })?;
+                // A total that adds up past i64 leaves the record as it was, its time too: refuse
+                // it, and roll back.
+                if adds_up && record.reached_at != now {
+                    return Err(past_i64(name, &record, score, subscore).into());
+                }
                 // Committed when this call returns only if it's the outermost transaction.
                 Ok((record, transaction.level() == 1))
             },
@@ -291,17 +315,21 @@ fn updates(mode: WriteMode, sort: Sort) -> Values {
             .set("subscore", latest("subscore"))
             .set("score", latest("score"))
             .set("updated_at", latest("updated_at")),
+        // Each total adds the submission only when the sum fits in i64, and the time is the
+        // submission's only when both do, so a total that would overflow, which PostgreSQL and
+        // MySQL refuse and SQLite makes a float, leaves the record's time for `write` to see.
+        // The time reads both totals, so it's set before them, for MySQL.
         WriteMode::Increment | WriteMode::Decrement => Values::new()
             .set("metadata", latest("metadata"))
-            .set("reached_at", latest("reached_at"))
             .set(
-                "subscore",
-                db::col("leaderboard_records.subscore") + db::excluded("subscore"),
+                "reached_at",
+                keep_if(
+                    &format!("{} AND {}", fits("score"), fits("subscore")),
+                    "reached_at",
+                ),
             )
-            .set(
-                "score",
-                db::col("leaderboard_records.score") + db::excluded("score"),
-            )
+            .set("subscore", added("subscore"))
+            .set("score", added("score"))
             .set("updated_at", latest("updated_at")),
     }
 }
@@ -312,4 +340,42 @@ fn keep_if(better: &str, column: &str) -> Raw {
     db::raw!(db::AssertSqlSafe(format!(
         "CASE WHEN {better} THEN excluded.{column} ELSE leaderboard_records.{column} END"
     )))
+}
+
+/// Whether the record's `column` plus the submission's fits in i64, in SQL that can't overflow
+/// itself: each `CASE` branch subtracts only on the side away from the limit it compares with.
+fn fits(column: &str) -> String {
+    format!(
+        "(CASE WHEN excluded.{column} > 0 THEN leaderboard_records.{column} <= {max} - excluded.{column} ELSE leaderboard_records.{column} >= -{max} - 1 - excluded.{column} END)",
+        max = i64::MAX
+    )
+}
+
+/// The record's `column` plus the submission's, or the record's own when the sum wouldn't fit.
+fn added(column: &str) -> Raw {
+    db::raw!(db::AssertSqlSafe(format!(
+        "CASE WHEN {} THEN leaderboard_records.{column} + excluded.{column} ELSE leaderboard_records.{column} END",
+        fits(column)
+    )))
+}
+
+/// The refusal of a submission whose `score` or `subscore`, as stored (negated for a decrement),
+/// takes `record`'s total past i64.
+fn past_i64(board: &str, record: &Record, score: i64, subscore: i64) -> Error {
+    let (field, total, amount, bounds) = match record.score.checked_add(score) {
+        None => ("score", record.score, score, ".min(..) and .max(..)"),
+        Some(_) => (
+            "subscore",
+            record.subscore,
+            subscore,
+            ".subscore_min(..) and .subscore_max(..)",
+        ),
+    };
+    let limit = if amount > 0 { i64::MAX } else { i64::MIN };
+    Error::invalid(
+        format!("That would take the {field} past {limit}, which a leaderboard can't hold."),
+        format!(
+            "{board:?}: the record's {field} {total} plus {amount} passes {limit}: bound the board's submissions with {bounds}"
+        ),
+    )
 }

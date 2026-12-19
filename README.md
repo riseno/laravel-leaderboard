@@ -94,15 +94,23 @@ let provider = LeaderboardServiceProvider::new()
     .board(Leaderboard::define("speedrun").ascending().min(1_000))         // lowest first: a time
     .board(Leaderboard::define("rating").keep_latest())                    // the latest, better or not
     .board(Leaderboard::define("xp").increment())                          // adds up
+    .board(Leaderboard::define("quiz").max(100).subscore_max(600))         // bounds on what a player claims
     .board(Leaderboard::define("ranked").authoritative());                 // never written by players
 ```
 
 A board ranks `descending()` (the default) or `ascending()`, and keeps each owner's best
 (`keep_best()`, the default), latest (`keep_latest()`), or adds up (`increment()`,
-`decrement()`). `min(..)` and `max(..)` bound each submission. `resets(cron)` starts a new period
-each time the cron fires, in UTC; without it, the board never resets. `winners(n)` is how many of
-the top a `PeriodEnded` carries (10), and `keep_periods(n)` lets `leaderboard:prune` delete
-older periods. Boot refuses a board that can't work, naming what to fix.
+`decrement()`). `min(..)` and `max(..)` bound each submission's score, and `subscore_min(..)` and
+`subscore_max(..)` its subscore; on a board that adds up, each submission's amount. `resets(cron)`
+starts a new period each time the cron fires, in UTC; without it, the board never resets.
+`winners(n)` is how many of the top a `PeriodEnded` carries (10), and `keep_periods(n)` lets
+`leaderboard:prune` delete older periods. Boot refuses a board that can't work, naming what to fix.
+
+A board players write through the [routes](#http-routes) takes whatever their client sends, so
+give it bounds, or make it `authoritative()` and take scores from your game servers: without
+`max(..)` a player can claim `i64::MAX`; without `subscore_max(..)` a player who reaches the max
+wins every tie with the largest subscore; and on a board that decrements, without `min(0)` a
+player sends a negative amount and adds to their total.
 
 ## Submit a score
 
@@ -125,7 +133,8 @@ A submission goes to the board's current period. On a board that keeps the best,
 scores goes to the better subscore, then to whoever reached it first. On one that adds up, the
 score and the subscore add the submission's. `changed` says whether the write changed the record;
 a submission that isn't a best changes nothing, `updated_at` included. A score outside the bounds
-is `ScoreOutOfRange`, and writes nothing.
+is `ScoreOutOfRange`; a subscore outside its bounds, and a total that would add up past `i64`,
+are `Invalid` (`422`, naming the limit); each writes nothing.
 
 ## Read a board
 
@@ -221,14 +230,15 @@ let provider = LeaderboardServiceProvider::new()
   (`per_page` 1 to 100, `n` 0 to 100), and one that isn't a number to its default.
 - The player's routes are in the `web` group, where the app's session guard signs the player in.
   A browser's `POST` needs its CSRF token: send the `XSRF-TOKEN` cookie back as `X-XSRF-TOKEN`,
-  as Axios does. A game client that signs in with a bearer token instead needs the app's own
-  `RequestGuard` (Laravel Rust 0.3 has no Sanctum) in a middleware of the `web` group, and the
-  player's `POST` route excepted from `PreventRequestForgery`, as a client with no session has no
-  token to send; that drops the check for browser sessions on that route too.
+  as Axios does. A game client that signs in with a bearer token instead: see
+  [Game clients with tokens](#game-clients-with-tokens).
+- The top is public, and every standing shows its owner's key (`owner_id`), `name` and
+  `metadata`: keep anything private out of the metadata, and out of `leaderboard_name()`.
 - The player's `POST` is refused in this order: `401` for a guest, `404 unknown_board`,
-  `403 authoritative_board`, `429` past `LEADERBOARD_PLAYER_SUBMITS_PER_MINUTE` (10) for that
-  player on that board, `422` for a body of the wrong type, then the submission's own refusals
-  (`422 score_out_of_range`, too much metadata).
+  `403 authoritative_board`, with the `organization` feature a `500` when no organization is
+  current ([Organizations](#organizations)), `429` past `LEADERBOARD_PLAYER_SUBMITS_PER_MINUTE`
+  (10) for that player on that board, `422` for a body of the wrong type, then the submission's
+  own refusals (`422 score_out_of_range`, a subscore out of bounds, too much metadata).
 
 The servers' route is in no group: no session, no CSRF. A game server sends its key as a bearer
 token and asks for JSON, or its refusals come as error pages:
@@ -248,8 +258,77 @@ curl https://example.com/leaderboards/speedrun/scores \
   that key across boards, `422` for a body of the wrong type, `422 invalid_leaderboard_input` for
   a `player` no row has, `404 unknown_board`, then the submission's own. A server may write an
   authoritative board.
-- **The rate limits need a shared cache store** (`CACHE_STORE=database` or `redis`): the memory
-  store counts on each server alone.
+- **The rate limits need a shared cache store** (`CACHE_STORE=database` or `redis`): the default,
+  `memory`, counts on each server alone, so a player gets the limit once per server.
+- The routes are in the `web` group, so a request without a cookie starts a session, as in any
+  Laravel app: the public top isn't rate-limited by the package, so throttle it in front of the
+  app if clients poll it.
+
+### Game clients with tokens
+
+A game client that signs in with a bearer token, not a session, needs the app's own
+`RequestGuard` (Laravel Rust 0.3 has no Sanctum), and no CSRF token, as it has no cookie for
+another site's page to ride. Put this in the `web` group in place of `PreventRequestForgery`: a
+request with a bearer token and no cookie is signed in by the token, and every other request, a
+browser's, is checked for its CSRF token as before.
+
+```rust,no_run
+# use laravel::auth::{Authenticatable, RememberToken};
+# use laravel::hash::PasswordHash;
+# use laravel::model::model;
+# #[model]
+# #[derive(Authenticatable)]
+# pub struct User { pub id: u64, pub email: String, #[serde(skip)] pub password: PasswordHash, #[serde(skip)] pub remember_token: Option<RememberToken> }
+use laravel::auth::{Authenticate, RequestGuard};
+use laravel::http::middleware::PreventRequestForgery;
+use laravel::http::{Middleware, Next, Request, Response};
+
+/// Your guard: the player whose token this is, as your app issued and stores it.
+pub struct GameTokens;
+
+impl RequestGuard for GameTokens {
+    type User = User;
+
+    async fn user(&self, request: &Request) -> laravel::Result<Option<User>> {
+        # let _ = request;
+        // look up a hash of request.bearer_token()
+        # Ok(None)
+    }
+}
+
+/// A game client, with its token and no cookie, signs in by the token and needs no CSRF token;
+/// anything else is a browser's request, checked as before.
+#[derive(Default)]
+pub struct GameClients(PreventRequestForgery);
+
+impl Middleware for GameClients {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        if request.bearer_token().is_some() && request.header("cookie").is_none() {
+            return Authenticate::via::<GameTokens>().handle(request, next).await;
+        }
+        self.0.handle(request, next).await
+    }
+}
+
+// src/app.rs
+# let app = laravel::Application::configure()
+.with_services(|app| {
+    app.instance(GameTokens);
+})
+.with_middleware(|middleware, _| {
+    middleware.web(|web| {
+        web.remove::<PreventRequestForgery>().append(GameClients::default());
+    });
+})
+# ;
+```
+
+- A token that isn't one is a `401`, never a fallback to the session.
+- A request with a cookie is a browser's, bearer token or not: another site's page can't skip the
+  check by adding a token, as the browser sends the player's cookie with it.
+- A game client sends no cookies (most HTTP clients don't unless asked). A browser game on another
+  origin also needs CORS for the `Authorization` header.
+
 
 ## When a call is refused
 
@@ -297,9 +376,14 @@ the tables without the scope: read them with `Record::scoped()`.
 - The routes run in the request's current organization: put laravel-organization's
   `IdentifyOrganization` in the `web` group for the player's routes. In laravel-organization 0.2
   it needs a signed-in member, so guests are refused, the public top included.
-- **The servers' route fails closed**: with no organization current it answers `500
-  leaderboard_misconfigured`, saying to put a global middleware in front of it that makes the
-  server's organization current; it never writes a server's score outside an organization.
+- **Both score routes fail closed**: with no organization current they answer `500
+  leaderboard_misconfigured`, saying what to put in front of them; neither writes a score outside
+  an organization.
+- **A server key writes to any organization**: `LEADERBOARD_SERVER_KEYS` are the app's, not an
+  organization's, and the servers' route writes to whichever organization is current. So the
+  global middleware in front of it must make it current from something the server can't choose,
+  such as the organization your app keeps for each key, never from a header the server sends,
+  or one tenant's game server could write another's boards.
 - laravel-organization 0.3, being built, adds `IdentifyOrganization::guests()`, which picks the
   organization by subdomain or header without a signed-in user, for the servers' route and for
   guests on the top. This README will show it once 0.3 is out.
@@ -326,8 +410,8 @@ the tables without the scope: read them with `Record::scoped()`.
 - **Database only.** A rank is an indexed count, which is fine up to a few hundred thousand
   records a period. A Redis copy for boards of millions is for a later version.
 - **Resets are in UTC**, as Laravel's scheduler reads crons.
-- **A total that adds up past `i64`** fails on PostgreSQL and MySQL, and SQLite keeps it as a
-  float: bound a board that adds up with `max(..)`.
+- **A total that would add up past `i64`** is refused with a `422` naming the limit, and the
+  record keeps its total: bound a board that adds up with `max(..)`.
 - **A tie of everything** (score, subscore and the microsecond) goes to the older record.
 - **A listener that runs longer than a minute** can see its event again from another server: key
   what it pays with `event.key(..)`.

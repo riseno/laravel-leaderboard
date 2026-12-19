@@ -41,9 +41,10 @@ fn app(url: &str) -> ApplicationBuilder {
     app
 }
 
-/// With organizations, what an app puts in front of the servers' route: the organization a
-/// header names, made current, as laravel-organization 0.3's `IdentifyOrganization::guests()`
-/// will.
+/// With organizations, a test's stand-in for what makes a request's organization current: the
+/// organization a header names. A real app takes it from something the client can't choose, as
+/// laravel-organization's `IdentifyOrganization` checks the player's membership, and a server's
+/// from its key.
 #[cfg(feature = "organization")]
 #[laravel::http::middleware]
 async fn server_organization(
@@ -70,10 +71,12 @@ async fn served() -> Cluster {
     cluster_with(1, |url, _| app(url)).await
 }
 
-/// The player's submission to `board`, as a game client sends it.
+/// The player's submission to `board`, as a game client sends it, in organization 1 when there
+/// are organizations.
 fn mine(app: &impl MakesHttpRequests, board: &str, body: Value) -> TestRequest {
     app.post(format!("/leaderboards/{board}/me"))
         .header("accept", "application/json")
+        .header("x-organization-id", "1")
         .json(body)
 }
 
@@ -109,13 +112,13 @@ fn answered(response: &TestResponse) -> Record {
 async fn a_player_submits_a_score_and_gets_the_record_whether_it_changed_and_its_rank() {
     let cluster = served().await;
     let (ada, bo) = cluster
-        .on(0, async || {
-            let ada = user("Ada").await;
-            Leaderboard::of("kills").submit(&ada, 50).await.unwrap();
-            (ada, user("Bo").await)
-        })
+        .on(0, async || (user("Ada").await, user("Bo").await))
         .await;
     let app = cluster.app();
+    mine(app, "kills", json!({ "score": 50 }))
+        .acting_as(&ada)
+        .await
+        .assert_ok();
 
     let first = mine(app, "kills", json!({ "score": 40 }))
         .acting_as(&bo)

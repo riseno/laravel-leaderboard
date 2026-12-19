@@ -58,8 +58,13 @@ async fn submit_mine<M: HasScores + Authenticatable>(
     if board.resolve().await?.defined.board.authoritative {
         return Err(Error::AuthoritativeBoard { board: board.name }.into());
     }
+    let config = LeaderboardConfig::current();
+    organization_current(
+        format!("POST {}/{{board}}/me", config.path),
+        "put laravel-organization's IdentifyOrganization in the web group, so a player's score goes to their organization's boards",
+    )?;
     let owner = Owner::of(&player);
-    let limit = Limit::per_minute(LeaderboardConfig::current().player_submits_per_minute);
+    let limit = Limit::per_minute(config.player_submits_per_minute);
     let key = format!(
         "leaderboard:player:{}:{}:{}",
         board.name, owner.kind, owner.id
@@ -78,14 +83,10 @@ async fn submit_from_server<M: HasScores + Authenticatable>(
     let config = LeaderboardConfig::current();
     let server =
         server_key(&config.server_keys, request.bearer_token()).ok_or(Error::UnknownServerKey)?;
-    // With organizations, a score with none current would land in no organization's boards.
-    if cfg!(feature = "organization") && current_organization() == 0 {
-        return Err(Error::config(
-            format!("POST {}/{{board}}/scores", config.path),
-            "has no organization current: put a global middleware in front of it that makes the server's organization current, such as one that reads an X-Organization header",
-        )
-        .into());
-    }
+    organization_current(
+        format!("POST {}/{{board}}/scores", config.path),
+        "put a global middleware in front of it that makes the server's organization current from something the server can't choose, such as the organization your app keeps for its key, never one the request names: any key of LEADERBOARD_SERVER_KEYS writes to whichever organization is current",
+    )?;
     let limit = Limit::per_minute(config.server_submits_per_minute);
     rate_limit::attempt(&format!("leaderboard:server:{server}"), limit).await??;
     let ServerScore {
@@ -111,6 +112,18 @@ async fn submit_from_server<M: HasScores + Authenticatable>(
         metadata,
     };
     submitted(&Leaderboard::of(board), &owner, score).await
+}
+
+/// With organizations, a score with none current would land in no organization's boards, so
+/// `route` refuses it, saying how to `fix` that.
+fn organization_current(route: String, fix: &str) -> Result<(), Error> {
+    if cfg!(feature = "organization") && current_organization() == 0 {
+        return Err(Error::config(
+            route,
+            format!("has no organization current: {fix}"),
+        ));
+    }
+    Ok(())
 }
 
 /// The SHA-256 of `token`, in hex, when it's one of `keys`: compared with every key, each in

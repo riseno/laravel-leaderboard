@@ -41,13 +41,15 @@ Leaderboard::define(name) -> Board
 | `.keep_best()` / `.keep_latest()` / `.increment()` / `.decrement()` | keep best | What a submission does to the record: [Writing](#writing) |
 | `.resets(cron)` / `.never_resets()` | never | A new period each time the five-field cron fires, in UTC; a day of the month and a day of the week together fire on either |
 | `.min(i64)` / `.max(i64)` | none | Inclusive bounds on each submission's score, the amount when it adds up |
+| `.subscore_min(i64)` / `.subscore_max(i64)` | none | The same for its subscore |
 | `.authoritative()` | off | Players can't submit to it over HTTP (`403`) |
 | `.winners(u32)` | 10 | How many of the top `PeriodEnded` carries: 1 to 1,000 |
 | `.keep_periods(u32)` | every period | How many periods `leaderboard:prune` keeps: 1 or more |
 
-Boot refuses, naming the board and what to fix: a name that isn't 1 to 64 of `a-z`, `0-9`, `-`,
-`_` and `.`; two boards of one name; `min` above `max`; a cron that doesn't parse or never fires;
-`winners` out of range; `keep_periods(0)`; a setting out of range.
+Boot refuses, naming the board and what to fix: a name that isn't 1 to 64 of `a-z`, `0-9`, `-`, `_`
+and `.`; two boards of one name; `min` above `max`, or `subscore_min` above `subscore_max`; a cron
+that doesn't parse or never fires; `winners` out of range; `keep_periods(0)`; a setting out of
+range.
 
 ## Settings
 
@@ -96,9 +98,10 @@ Submitted { record: Record, changed: bool }
 
 - The submission goes to the board's current period, by its schedule and the app's clock.
 - It is one upsert in a transaction that reads the record back while it holds the row's lock.
-- Refused, writing nothing: a score outside the bounds (`ScoreOutOfRange`); metadata over 4,096
-  bytes of JSON, a handle of a past period, or `i64::MIN` on a board that decrements (`Invalid`);
-  an unknown board (`UnknownBoard`).
+- Refused, writing nothing: a score outside the bounds (`ScoreOutOfRange`); a subscore outside
+  its bounds, metadata over 4,096 bytes of JSON, a handle of a past period, `i64::MIN` on a board
+  that decrements, or a total that would add up past `i64` (`Invalid`, naming the limit); an
+  unknown board (`UnknownBoard`).
 - `metadata` is `{}` without one; `subscore` is 0.
 
 ## Reading
@@ -176,9 +179,10 @@ app's session guard, CSRF on `POST`); the servers' is in none (no session, no CS
 - A standing is `{rank, owner_id, name, score, subscore, metadata, reached_at}`, `name` from
   `leaderboard_name()` of the page's `M`s (one query), `null` for another kind of owner.
 - `rank` in a submission's answer is the record's rank in its period.
-- The player's `POST`, refused in order: `401`, `404 unknown_board`, `403 authoritative_board`,
-  `429` past `LEADERBOARD_PLAYER_SUBMITS_PER_MINUTE` per player and board (with `Retry-After`),
-  `422` for a body of the wrong type (`errors.<field>`), then `submit`'s refusals.
+- The player's `POST`, refused in order: `401`, `404 unknown_board`, `403 authoritative_board`, with
+  `organization` `500 leaderboard_misconfigured` when no organization is current, `429` past
+  `LEADERBOARD_PLAYER_SUBMITS_PER_MINUTE` per player and board (with `Retry-After`), `422` for a
+  body of the wrong type (`errors.<field>`), then `submit`'s refusals.
 - The servers' `POST`, refused in order: `401 unknown_server_key` (a key compared whole, in
   constant time, with every key; one answer whatever's wrong), with `organization` `500
   leaderboard_misconfigured` when no organization is current, `429` past
@@ -187,7 +191,10 @@ app's session guard, CSRF on `POST`); the servers' is in none (no session, no CS
   an `M`'s key, then `submit`'s refusals (`404 unknown_board` first). It writes authoritative
   boards too. A server sends `Accept: application/json` for JSON refusals.
 - The limits are counted in the app's cache store, which the servers must share
-  (`CACHE_STORE=database` or `redis`).
+  (`CACHE_STORE=database` or `redis`; the default, `memory`, counts per server).
+- The top is public: every standing's `owner_id`, `name` and `metadata` are anyone's to read.
+- A game client with a bearer token: the README's "Game clients with tokens" middleware, in the
+  `web` group in place of `PreventRequestForgery`.
 
 ## Testing your app
 
@@ -211,8 +218,11 @@ With `organization`, records and periods belong to the current laravel-organizat
 `Record::scoped()` and `LeaderboardPeriod::scoped()`. The package's upserts name their
 organization and pass the guard's opt-out, as their unique keys start with `organization_id`.
 
-- The routes write and read in the request's current organization. The servers' route refuses
+- The routes write and read in the request's current organization. Both score routes refuse
   with `500 leaderboard_misconfigured` when none is current, rather than writing outside one.
+- A server key isn't an organization's: the servers' route writes to whichever organization the
+  app's middleware makes current, so that middleware takes it from the key, never from the
+  request.
 - `leaderboard:end-periods` runs each period as its organization (`Organization::execute`), so
   `PeriodEnded`'s listeners see it; the prune goes through every organization.
 - laravel-organization 0.3's `IdentifyOrganization::guests()` (not out yet) will make an
@@ -230,7 +240,7 @@ organization and pass the guard's opt-out, as their unique keys start with `orga
 | `AuthoritativeBoard { board }` | 403 | `authoritative_board`, `is_authoritative_board` | a player submits to an authoritative board |
 | `NotRanked` | 404 | `not_ranked`, `is_not_ranked` | the `me` route without a record |
 | `UnknownServerKey` | 401 | `unknown_server_key`, `is_unknown_server_key` | the servers' route without a valid key |
-| `Invalid { reason, message }` | 422 | `invalid_leaderboard_input`, `is_invalid_leaderboard_input` | an argument the call can't take |
+| `Invalid { reason, message }` | 422 | `invalid_leaderboard_input`, `is_invalid_leaderboard_input` | an argument the call can't take, such as a subscore out of bounds or a total past `i64` |
 | `Config { setting, message }` | 500 | `leaderboard_misconfigured`, `is_leaderboard_misconfigured` | a setting or board that can't work |
 
 A JSON request refused with a 4xx gets `{"message": .., "error": .., ..fields}`.

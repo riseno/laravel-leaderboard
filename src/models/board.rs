@@ -69,6 +69,8 @@ pub struct Board {
     pub(crate) resets: Option<String>,
     pub(crate) min: Option<i64>,
     pub(crate) max: Option<i64>,
+    pub(crate) subscore_min: Option<i64>,
+    pub(crate) subscore_max: Option<i64>,
     pub(crate) authoritative: bool,
     pub(crate) winners: u32,
     pub(crate) keep_periods: Option<u32>,
@@ -83,6 +85,8 @@ impl Board {
             resets: None,
             min: None,
             max: None,
+            subscore_min: None,
+            subscore_max: None,
             authoritative: false,
             winners: 10,
             keep_periods: None,
@@ -199,6 +203,31 @@ impl Board {
         self
     }
 
+    /// Refuse a submission whose subscore is below `subscore`, as [`min`](Self::min) does a
+    /// score: without it, a player who reaches the board's max wins every tie with the largest
+    /// subscore. For [`increment`](Self::increment) and [`decrement`](Self::decrement), each
+    /// submission's amount.
+    ///
+    /// ```
+    /// let speedrun = laravel_leaderboard::Leaderboard::define("speedrun").subscore_min(0).subscore_max(59);
+    /// ```
+    pub const fn subscore_min(mut self, subscore: i64) -> Self {
+        self.subscore_min = Some(subscore);
+        self
+    }
+
+    /// Refuse a submission whose subscore is above `subscore`, as [`max`](Self::max) does a
+    /// score; for [`increment`](Self::increment) and [`decrement`](Self::decrement), each
+    /// submission's amount.
+    ///
+    /// ```
+    /// let quiz = laravel_leaderboard::Leaderboard::define("quiz").max(100).subscore_max(1_000);
+    /// ```
+    pub const fn subscore_max(mut self, subscore: i64) -> Self {
+        self.subscore_max = Some(subscore);
+        self
+    }
+
     /// Let only the app's code and game servers write the board: its route for players,
     /// `POST {path}/{board}/me`, refuses with
     /// [`AuthoritativeBoard`](crate::Error::AuthoritativeBoard).
@@ -247,13 +276,20 @@ impl Board {
                 "isn't a name a board can have: give 1 to 64 of a-z, 0-9, -, _ and ., such as \"weekly-kills\"",
             ));
         }
-        if let (Some(min), Some(max)) = (self.min, self.max)
-            && min > max
-        {
-            return Err(Error::config(
-                setting,
-                format!("has .min({min}) above .max({max}): give a min at or below the max"),
-            ));
+        for (name, min, max) in [
+            ("", self.min, self.max),
+            ("subscore_", self.subscore_min, self.subscore_max),
+        ] {
+            if let (Some(min), Some(max)) = (min, max)
+                && min > max
+            {
+                return Err(Error::config(
+                    setting,
+                    format!(
+                        "has .{name}min({min}) above .{name}max({max}): give a min at or below the max"
+                    ),
+                ));
+            }
         }
         if let Some(cron) = &self.resets {
             let schedule = Schedule::parse(cron).map_err(|error| {
@@ -573,6 +609,12 @@ mod tests {
             (
                 Leaderboard::define("bounds").min(10).max(9),
                 "has .min(10) above .max(9)",
+            ),
+            (
+                Leaderboard::define("bounds")
+                    .subscore_min(1)
+                    .subscore_max(0),
+                "has .subscore_min(1) above .subscore_max(0)",
             ),
             (
                 Leaderboard::define("cron").resets("0 0 * *"),
