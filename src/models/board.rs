@@ -457,10 +457,6 @@ impl Boards {
     }
 
     /// Every board, in no order.
-    #[expect(
-        dead_code,
-        reason = "step 3's end and prune commands go through every board"
-    )]
     pub(crate) fn all(&self) -> impl Iterator<Item = &Arc<Defined>> {
         self.0.values()
     }

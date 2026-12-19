@@ -1,7 +1,7 @@
 //! The scheduled commands: `leaderboard:end-periods` every minute and `leaderboard:prune` daily,
 //! each on one server.
 
-mod end_periods;
+pub(crate) mod end_periods;
 mod prune;
 
 use laravel::container::Registrar;

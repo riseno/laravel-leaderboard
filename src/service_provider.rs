@@ -205,7 +205,6 @@ impl fmt::Debug for LeaderboardConfig {
 
 impl LeaderboardConfig {
     /// The settings as the app has them.
-    #[expect(dead_code, reason = "steps 2 to 4 read it")]
     pub(crate) fn current() -> Self {
         laravel::config().section::<Self>().clone()
     }
