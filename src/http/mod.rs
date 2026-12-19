@@ -1,6 +1,6 @@
 //! The optional routes, which `LeaderboardServiceProvider::routes::<M>()` registers for the
-//! owner model `M`: reads for anyone and for the signed-in player (step 2), and scores from
-//! players and from game servers (step 4).
+//! owner model `M`: reads for anyone and for the signed-in player, and scores from players and
+//! from game servers.
 
 mod reads;
 mod scores;

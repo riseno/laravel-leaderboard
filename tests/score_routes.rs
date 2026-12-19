@@ -102,7 +102,7 @@ async fn stored(cluster: &Cluster, board: &str, player: &User) -> Option<Record>
 
 /// The answer's record, read back as the model.
 fn answered(response: &TestResponse) -> Record {
-    serde_json::from_value(response.json()["record"].clone()).unwrap()
+    serde_json::from_value(response.json()["data"]["record"].clone()).unwrap()
 }
 
 #[tokio::test]
@@ -124,7 +124,7 @@ async fn a_player_submits_a_score_and_gets_the_record_whether_it_changed_and_its
     let record = stored(&cluster, "kills", &bo).await.unwrap();
     assert_eq!(
         first.json(),
-        json!({ "record": record, "changed": true, "rank": 2 })
+        json!({ "data": { "record": record, "changed": true, "rank": 2 } })
     );
     assert_eq!(
         (record.score, record.subscore, &record.metadata),
@@ -134,14 +134,12 @@ async fn a_player_submits_a_score_and_gets_the_record_whether_it_changed_and_its
     let worse = mine(app, "kills", json!({ "score": 30 }))
         .acting_as(&bo)
         .await;
-    let kept = answered(&worse);
+    assert_eq!(answered(&worse), record, "the board keeps the best");
     assert_eq!(
-        (kept.id, kept.score, kept.reached_at),
-        (record.id, 40, record.reached_at),
-        "the board keeps the best"
-    );
-    assert_eq!(
-        (&worse.json()["changed"], &worse.json()["rank"]),
+        (
+            &worse.json()["data"]["changed"],
+            &worse.json()["data"]["rank"]
+        ),
         (&json!(false), &json!(2))
     );
 
@@ -159,7 +157,10 @@ async fn a_player_submits_a_score_and_gets_the_record_whether_it_changed_and_its
         (60, 2, &json!({ "map": "dust" }))
     );
     assert_eq!(
-        (&best.json()["changed"], &best.json()["rank"]),
+        (
+            &best.json()["data"]["changed"],
+            &best.json()["data"]["rank"]
+        ),
         (&json!(true), &json!(1))
     );
     assert_eq!(stored(&cluster, "kills", &bo).await.unwrap(), record);
@@ -170,7 +171,7 @@ async fn a_player_submits_a_score_and_gets_the_record_whether_it_changed_and_its
             .acting_as(&ada)
             .await;
         assert_eq!(answered(&added).score, total);
-        assert_eq!(added.json()["changed"], json!(true));
+        assert_eq!(added.json()["data"]["changed"], json!(true));
     }
 }
 
@@ -360,7 +361,7 @@ async fn a_game_server_submits_for_a_player_with_either_key_even_to_an_authorita
     let record = stored(&cluster, "ranked", &ada).await.unwrap();
     assert_eq!(
         first.json(),
-        json!({ "record": record, "changed": true, "rank": 1 })
+        json!({ "data": { "record": record, "changed": true, "rank": 1 } })
     );
 
     let second = scores(
@@ -381,7 +382,7 @@ async fn a_game_server_submits_for_a_player_with_either_key_even_to_an_authorita
         ),
         (bo.id.cast_signed(), 80, 4, &json!({ "match": 812 }))
     );
-    assert_eq!(second.json()["rank"], json!(1));
+    assert_eq!(second.json()["data"]["rank"], json!(1));
     assert_eq!(stored(&cluster, "ranked", &bo).await.unwrap(), record);
 }
 
@@ -548,7 +549,7 @@ async fn servers_adding_up_one_record_at_once_each_get_their_own_total() {
                 let response =
                     scores(&app, "xp", key, json!({ "player": player, "score": i + 1 })).await;
                 response.assert_ok();
-                response.json()
+                response.json()["data"].clone()
             })
         })
         .await;
@@ -632,7 +633,7 @@ mod organizations {
             response.assert_ok();
             (
                 answered(&response).organization_id,
-                response.json()["rank"].clone(),
+                response.json()["data"]["rank"].clone(),
             )
         };
 

@@ -260,11 +260,13 @@ impl IntoFuture for PendingSubmit {
 /// own columns are qualified with the table, as PostgreSQL needs.
 fn updates(mode: WriteMode, sort: Sort) -> Values {
     let latest = |column: &str| db::excluded(column);
-    let updates = match mode {
+    match mode {
         // MySQL applies the assignments left to right, each seeing those before it, where
         // PostgreSQL and SQLite read the row as it was: so each `CASE` reads only columns set
         // after it, and the score, which the others' `better` reads, is set last. The score's
         // own `CASE` needn't read the subscore: on a tie of scores either score is the same.
+        // `updated_at` is one of them, as Eloquent's: a submission that isn't better changes
+        // nothing.
         WriteMode::KeepBest => {
             let (better, higher) = match sort {
                 Sort::Descending => (
@@ -279,6 +281,7 @@ fn updates(mode: WriteMode, sort: Sort) -> Values {
             Values::new()
                 .set("metadata", keep_if(better, "metadata"))
                 .set("reached_at", keep_if(better, "reached_at"))
+                .set("updated_at", keep_if(better, "updated_at"))
                 .set("subscore", keep_if(better, "subscore"))
                 .set("score", keep_if(higher, "score"))
         }
@@ -286,7 +289,8 @@ fn updates(mode: WriteMode, sort: Sort) -> Values {
             .set("metadata", latest("metadata"))
             .set("reached_at", latest("reached_at"))
             .set("subscore", latest("subscore"))
-            .set("score", latest("score")),
+            .set("score", latest("score"))
+            .set("updated_at", latest("updated_at")),
         WriteMode::Increment | WriteMode::Decrement => Values::new()
             .set("metadata", latest("metadata"))
             .set("reached_at", latest("reached_at"))
@@ -297,9 +301,9 @@ fn updates(mode: WriteMode, sort: Sort) -> Values {
             .set(
                 "score",
                 db::col("leaderboard_records.score") + db::excluded("score"),
-            ),
-    };
-    updates.set("updated_at", db::excluded("updated_at"))
+            )
+            .set("updated_at", latest("updated_at")),
+    }
 }
 
 /// `column` from the submission when `better`, a condition in SQL, holds, else the record's own.

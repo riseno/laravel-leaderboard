@@ -1,9 +1,9 @@
-use laravel::db::{self, col};
 use laravel::model::model;
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::HasScores;
+use crate::models::owner;
 
 /// One owner's score on one board in one period: its subscore, its metadata, and when it reached
 /// the score, which breaks a tie. [`Leaderboard::submit`](crate::Leaderboard::submit) writes it,
@@ -72,11 +72,7 @@ impl Record {
         if self.owner_type != M::META.table {
             return Ok(None);
         }
-        // ponytail: the default connection's table, which is the model's unless it names another.
-        db::table(M::META.table)
-            .filter(col(M::META.key.name()).eq(self.owner_id))
-            .first::<M>()
-            .await
+        owner::find(self.owner_id).await
     }
 }
 

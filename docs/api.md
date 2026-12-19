@@ -1,8 +1,7 @@
 # laravel-leaderboard reference
 
 The [README](../README.md) is the guide; this is the lookup. Every item here has a doc comment with
-an example: `cargo doc --open --all-features --features laravel/database-sqlite`. Pass 1 is in
-progress: _step N_ marks what a later step builds; the rest works.
+an example: `cargo doc --open --all-features --features laravel/database-sqlite`.
 
 - [The prelude](#the-prelude)
 - [Setup](#setup)
@@ -31,7 +30,7 @@ progress: _step N_ marks what a later step builds; the rest works.
 ```rust,ignore
 LeaderboardServiceProvider::new()            // migrations, boards, commands, error rendering, the boot check
     .board(Board)                            // boot refuses two of one name
-    .routes::<M: HasScores>()                // the HTTP routes, with M as the player
+    .routes::<M: HasScores + Authenticatable>()   // the HTTP routes, with the signed-in M as the player
 
 Leaderboard::define(name) -> Board
 ```
@@ -73,7 +72,7 @@ pub trait HasScores: Model<Key: OwnerKey> {
 }
 OwnerKey: i64, u64                                          // sealed; .to_i64()
 record.owner::<M>() -> Option<M>                            // None for another kind of owner, or a deleted one
-Standing::owners::<M>(&[Standing]) -> HashMap<i64, M>       // step 2: one query, by owner_id
+Standing::owners::<M>(&[Standing]) -> HashMap<i64, M>       // one query, by owner_id
 ```
 
 A record's owner is the model's table (`owner_type`) and key (`owner_id`), so one board can rank
@@ -90,7 +89,7 @@ Submitted { record: Record, changed: bool }
 
 | `WriteMode` | The record after a submission | `changed` |
 | --- | --- | --- |
-| `KeepBest` | The submission's score, subscore, metadata and time if it's better: a better score, or the same score and a better subscore, in the board's sort; else unchanged | when it was better, or the first |
+| `KeepBest` | The submission's score, subscore, metadata and time if it's better: a better score, or the same score and a better subscore, in the board's sort; else unchanged, `updated_at` too | when it was better, or the first |
 | `KeepLatest` | The submission | always |
 | `Increment` | The score and the subscore plus the submission's; its metadata and time | always |
 | `Decrement` | The score and the subscore less the submission's; its metadata and time | always |
@@ -104,8 +103,6 @@ Submitted { record: Record, changed: bool }
 
 ## Reading
 
-_Step 2._
-
 ```rust,ignore
 leaderboard.top(n: u32) -> PendingTop            // 1 to 1,000
 PendingTop .page(u32)                            // from 1; awaits to Vec<Standing>, best first
@@ -117,15 +114,19 @@ Standing { rank: u64, record: Record }           // JSON: the record's fields be
 ```
 
 The order is total: the score, then the subscore (both in the board's sort), then `reached_at`,
-earliest first, then `id`. A rank is 1 + the count of the better records.
+earliest first, then `id`. A rank is 1 + the count of the better records, the record's own row
+left out. `top(n)` out of 1 to 1,000, `page(0)`, `around` past 100 and `only` past 1,000 ids are
+`Invalid`. `around` reads its window in one statement, so it holds the owner while other servers
+write; when their writes move the owner more than 10 places between its count and its read five
+times running, it fails with an error that says to read again.
 
 ## Seasons
 
 ```rust,ignore
 leaderboard.previous() -> Leaderboard            // the period before; a board that never resets has none
 leaderboard.period(key) -> Leaderboard           // any period by its key
-leaderboard.periods() -> db::Builder<LeaderboardPeriod>   // step 3: newest first
-leaderboard.next_reset() -> Option<Timestamp>    // step 3: None for a board that never resets
+leaderboard.periods() -> db::Builder<LeaderboardPeriod>   // newest first, in the organization
+leaderboard.next_reset() -> Option<Timestamp>    // None for a board that never resets
 ```
 
 A period's key is its start in UTC, `2026-12-14T00:00Z`, or `all` for a board that never resets.
@@ -135,40 +136,62 @@ The period's first submission on each server writes its `leaderboard_periods` ro
 
 | Event | Fields | When |
 | --- | --- | --- |
-| `PeriodEnded` | `board`, `period: LeaderboardPeriod`, `winners: Vec<Standing>`, `organization_id` | _step 3_: once a period's end is `LEADERBOARD_END_GRACE_SECONDS` past, at least once |
+| `PeriodEnded` | `board`, `period: LeaderboardPeriod`, `winners: Vec<Standing>`, `organization_id` | once a period's end is `LEADERBOARD_END_GRACE_SECONDS` past, at least once, per organization |
 
 `event.key(&winner)` is `leaderboard:{organization}:{board}:{period}:{owner_type}:{owner_id}`, the
-key to pay a prize once with.
+key to pay a prize once with. `winners` are the top `winners(n)` as `top` ranks them;
+`event.period` is the row as claimed, with `attempts` counting this try (1 the first time).
 
 ## Commands
 
-_Step 3._ Registered and scheduled by the provider, each with `on_one_runner()`.
+Registered and scheduled by the provider, each with `on_one_runner()`.
 
-| Command | When | What it does |
-| --- | --- | --- |
-| `leaderboard:end-periods` | every minute | Claims each ended period with a lease, sends `PeriodEnded`, marks it announced; a listener's error retries with a backoff |
-| `leaderboard:prune` | daily | Deletes the announced periods older than a board's `keep_periods(n)`, with their records |
+| Command | When | What it does | Prints |
+| --- | --- | --- | --- |
+| `leaderboard:end-periods` | every minute | Claims each period whose end is the grace past with a 60-second lease, up to 100 a run, oldest first; sends `PeriodEnded`; marks it announced | `Periods ended: N.` |
+| `leaderboard:prune` | daily | Deletes the announced periods older than a board's newest `keep_periods(n)`, in each organization, their records 1,000 a statement, then the row | `Periods pruned: N, with M records.` |
+
+- A listener's error keeps the period unannounced, its error in `last_error` (one line, up to 1,000
+  characters), and the period waits a backoff of 60 seconds doubling with each try, up to 32
+  minutes. The run sends the rest, then fails (exit 1) naming each failed period.
+- A period of a board that's no longer defined, or of an organization `Organization::find` doesn't
+  find, is marked announced without an event, with a `warn!`.
+- Neither touches a period that isn't announced, and the prune never deletes a board's `all`.
 
 ## HTTP routes
 
-_Steps 2 and 4._ With `.routes::<M>()`, under `LEADERBOARD_PATH`.
+With `.routes::<M>()`, under `LEADERBOARD_PATH`. The player's routes are in the `web` group (the
+app's session guard, CSRF on `POST`); the servers' is in none (no session, no CSRF).
 
 | Route | Who | Answers |
 | --- | --- | --- |
-| `GET {path}/{board}?page=&per_page=&period=` | anyone | a page of the top; `per_page` 1 to 100 |
-| `GET {path}/{board}/me?period=` | the signed-in `M` | the player's standing; `404 not_ranked` without one |
-| `GET {path}/{board}/around-me?n=&period=` | the signed-in `M` | the players around them; `n` 0 to 100 |
-| `POST {path}/{board}/me` | the signed-in `M` | `{score, subscore?, metadata?}`; `403 authoritative_board` on an authoritative board |
-| `POST {path}/{board}/scores` | a game server | `{player, score, subscore?, metadata?}` with `Authorization: Bearer <key>`; `401 unknown_server_key` |
+| `GET {path}/{board}?page=&per_page=&period=` | anyone | `{data: [standing], page, per_page}`; `page` from 1 (1), `per_page` 1 to 100 (25) |
+| `GET {path}/{board}/me?period=` | the signed-in `M` | `{data: standing}`; `404 not_ranked` without a record |
+| `GET {path}/{board}/around-me?n=&period=` | the signed-in `M` | `{data: [standing]}`, `n` 0 to 100 (5); `{data: []}` without a record |
+| `POST {path}/{board}/me` | the signed-in `M` | `{score, subscore?, metadata?}` to `{data: {record, changed, rank}}` |
+| `POST {path}/{board}/scores` | a game server | `{player, score, subscore?, metadata?}`, `Authorization: Bearer <key>`, to `{data: {record, changed, rank}}` |
 
-`period` is `previous` or a key. A standing is `{rank, owner_id, name, score, subscore, metadata,
-reached_at}`; a submission answers `{record, changed, rank}`. The submissions are limited to
-`LEADERBOARD_PLAYER_SUBMITS_PER_MINUTE` per player and `LEADERBOARD_SERVER_SUBMITS_PER_MINUTE`
-per key.
+- `period` is `previous` or a key. A number out of range is its nearest bound, and one that isn't
+  a number its default; the top echoes the `page` and `per_page` it used.
+- A standing is `{rank, owner_id, name, score, subscore, metadata, reached_at}`, `name` from
+  `leaderboard_name()` of the page's `M`s (one query), `null` for another kind of owner.
+- `rank` in a submission's answer is the record's rank in its period.
+- The player's `POST`, refused in order: `401`, `404 unknown_board`, `403 authoritative_board`,
+  `429` past `LEADERBOARD_PLAYER_SUBMITS_PER_MINUTE` per player and board (with `Retry-After`),
+  `422` for a body of the wrong type (`errors.<field>`), then `submit`'s refusals.
+- The servers' `POST`, refused in order: `401 unknown_server_key` (a key compared whole, in
+  constant time, with every key; one answer whatever's wrong), with `organization` `500
+  leaderboard_misconfigured` when no organization is current, `429` past
+  `LEADERBOARD_SERVER_SUBMITS_PER_MINUTE` per key (the limiter's key is the key's SHA-256),
+  `422` for a body of the wrong type, `422 invalid_leaderboard_input` for a `player` that isn't
+  an `M`'s key, then `submit`'s refusals (`404 unknown_board` first). It writes authoritative
+  boards too. A server sends `Accept: application/json` for JSON refusals.
+- The limits are counted in the app's cache store, which the servers must share
+  (`CACHE_STORE=database` or `redis`).
 
 ## Testing your app
 
-_Step 4._ `laravel_leaderboard::testing`:
+`laravel_leaderboard::testing`, each awaited:
 
 ```rust,ignore
 assert_score(&M, board, score)      // the current period's record has that score
@@ -177,6 +200,9 @@ assert_not_ranked(&M, board)
 end_periods()                       // runs leaderboard:end-periods now, past the grace
 ```
 
+The assertions read the current period in the current organization and panic saying what they
+found. `end_periods` panics with a listener's error, and doesn't skip a backoff.
+
 ## Organizations
 
 With `organization`, records and periods belong to the current laravel-organization
@@ -184,6 +210,13 @@ With `organization`, records and periods belong to the current laravel-organizat
 `#[belongs_to_organization]`, so the guard refuses an app's own unscoped read: use
 `Record::scoped()` and `LeaderboardPeriod::scoped()`. The package's upserts name their
 organization and pass the guard's opt-out, as their unique keys start with `organization_id`.
+
+- The routes write and read in the request's current organization. The servers' route refuses
+  with `500 leaderboard_misconfigured` when none is current, rather than writing outside one.
+- `leaderboard:end-periods` runs each period as its organization (`Organization::execute`), so
+  `PeriodEnded`'s listeners see it; the prune goes through every organization.
+- laravel-organization 0.3's `IdentifyOrganization::guests()` (not out yet) will make an
+  organization current without a signed-in user, for the servers' route and guests' reads.
 
 ## Errors
 
@@ -216,7 +249,7 @@ A JSON request refused with a 4xx gets `{"message": .., "error": .., ..fields}`.
 | `score`, `subscore` | big integer | `subscore` 0 by default |
 | `metadata` | JSON | `{}` without one |
 | `reached_at` | timestamp(6) | when it reached its score |
-| `created_at`, `updated_at` | timestamp | |
+| `created_at`, `updated_at` | timestamp | `updated_at`: the last write that changed it |
 
 Unique `leaderboard_records_owner_unique` on `(organization_id, board, period, owner_type,
 owner_id)`; `leaderboard_records_rank_index` on `(organization_id, board, period, score,

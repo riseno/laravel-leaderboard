@@ -1,9 +1,11 @@
 # API sketch
 
-Written before the code, as the owner's rule 1 asks. It shows the public API on one screen, the
-concepts it has and the ones it leaves out, and why. The README and `docs/api.md` describe what
-shipped. `✓` marks what the foundation built; steps 2 to 4 build the rest with these signatures
-(the step is named on each section), and step 5 merges them.
+**This is the design from before the code, not the API as shipped.** The README and `docs/api.md`
+describe what shipped, and they win wherever they differ: every answer of the routes is wrapped in
+`data`, out-of-range numbers in a route's query string clamp, and a keep-best submission that isn't
+better leaves `updated_at`. Written as the owner's rule 1 asks, it shows the public API on one
+screen, the concepts it has and the ones it leaves out, and why. `✓` marks what the foundation
+built; steps 2 to 4 built the rest, each named on its section.
 
 ## The whole package in one screen
 

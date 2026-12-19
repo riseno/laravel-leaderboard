@@ -250,7 +250,7 @@ impl Standing {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        // ponytail: the default connection's table, as `Record::owner` reads it.
+        // ponytail: the default connection's table, as `owner::find` reads it.
         let owners: Vec<M> = db::table(M::META.table)
             .filter(col(M::META.key.name()).is_in(ids))
             .get()
@@ -263,7 +263,10 @@ impl Standing {
 }
 
 /// The `owner`'s record among `resolved`'s, if it has one there.
-async fn record_of(resolved: &Resolved, owner: &Owner) -> laravel::Result<Option<Record>> {
+pub(crate) async fn record_of(
+    resolved: &Resolved,
+    owner: &Owner,
+) -> laravel::Result<Option<Record>> {
     resolved
         .records()
         .filter(Record::owner_type.eq(owner.kind) & Record::owner_id.eq(owner.id))

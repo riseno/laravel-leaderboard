@@ -3,7 +3,6 @@
 
 use laravel::auth::{Authenticatable, Authenticated};
 use laravel::container::Registrar;
-use laravel::db::{self, col};
 use laravel::http::{Json, Request};
 use laravel::rate_limit::{self, Limit};
 use laravel::routing::Params;
@@ -12,7 +11,7 @@ use sha2::{Digest, Sha256};
 use subtle::{Choice, ConstantTimeEq};
 
 use crate::integrations::organization::current_organization;
-use crate::models::owner::Owner;
+use crate::models::owner::{self, Owner};
 use crate::models::ranking;
 use crate::{Error, HasScores, Leaderboard, LeaderboardConfig, Submitted};
 
@@ -95,12 +94,7 @@ async fn submit_from_server<M: HasScores + Authenticatable>(
         subscore,
         metadata,
     } = request.parse()?;
-    // ponytail: the default connection's table, as `Record::owner` reads it.
-    let Some(owner) = db::table(M::META.table)
-        .filter(col(M::META.key.name()).eq(player))
-        .first::<M>()
-        .await?
-    else {
+    let Some(owner) = owner::find::<M>(player).await? else {
         return Err(Error::invalid(
             "We can't find that player.",
             format!(
@@ -132,8 +126,8 @@ fn server_key(keys: &[String], token: Option<&str>) -> Option<String> {
     bool::from(known).then(|| token.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Submit `score` for `owner`, and answer `{record, changed, rank}`, the rank in the record's
-/// period.
+/// Submit `score` for `owner`, and answer `{data: {record, changed, rank}}`, the rank in the
+/// record's period.
 async fn submitted<M: HasScores>(
     board: &Leaderboard,
     owner: &M,
@@ -151,7 +145,7 @@ async fn submitted<M: HasScores>(
     let resolved = board.period(record.period.clone()).resolve().await?;
     let rank = ranking::rank(&resolved, &record).await?;
     Ok(Json(
-        json!({ "record": record, "changed": changed, "rank": rank }),
+        json!({ "data": { "record": record, "changed": changed, "rank": rank } }),
     ))
 }
 

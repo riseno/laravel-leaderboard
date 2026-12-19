@@ -5,12 +5,6 @@ code, scores kept best, latest or added up in one upsert, ranks, the players aro
 friends-only boards, and seasons that reset on a schedule, with the past ones kept and a
 `PeriodEnded` event for prizes. Safe on any number of servers.
 
-> **Pass 1 is in progress.** The foundation (setup, boards, `submit`, the tables) works. Step 2
-> builds the reads (`top`, `rank_of`, `around`, `only`) and the read routes, step 3 the seasons
-> (`periods`, `next_reset`, `PeriodEnded`, the prune), and step 4 the score routes and the test
-> helpers; until then those calls are stubs. [`docs/api-sketch.md`](docs/api-sketch.md) is the
-> design.
-
 ## At a glance
 
 ```toml
@@ -129,8 +123,9 @@ if submitted.changed {
 
 A submission goes to the board's current period. On a board that keeps the best, a tie of
 scores goes to the better subscore, then to whoever reached it first. On one that adds up, the
-score and the subscore add the submission's. `changed` says whether the write changed the record.
-A score outside the bounds is `ScoreOutOfRange`, and writes nothing.
+score and the subscore add the submission's. `changed` says whether the write changed the record;
+a submission that isn't a best changes nothing, `updated_at` included. A score outside the bounds
+is `ScoreOutOfRange`, and writes nothing.
 
 ## Read a board
 
@@ -144,11 +139,15 @@ for standing in board.top(10).page(2).await? {                  // ranks 11 to 2
 let me = board.rank_of(&user).await?;                           // None without a score
 let near = board.around(&user, 5).await?;
 let friends = board.only::<User>(friends).top(50).await?;       // ranked among the ids you give
+let players = board.count().await?;
 # Ok(()) }
 ```
 
-_Step 2._ No two records share a rank: the order is the score, the subscore, who reached it
-first, then the oldest record. A rank is an indexed count of the better records.
+No two records share a rank: the order is the score, the subscore, who reached it first, then
+the oldest record, so `top`, `rank_of` and `around` agree on every rank. A rank is an indexed
+count of the better records. `around` reads its window in one statement, so it holds the player
+even while other servers write; if their writes move the player more than 10 places between its
+count and its read five times running, it fails with an error that says to read again.
 
 ## Seasons
 
@@ -163,10 +162,11 @@ board.next_reset().await?;                                      // Some(2026-12-
 # Ok(()) }
 ```
 
-_Step 3._ A period's key is its start, from the schedule, so every server writes into the same
-period with no coordination. `leaderboard:end-periods` runs every minute on one server and sends
-`PeriodEnded` with the top `winners` once a period's end is a minute past, at least once:
-`event.key(&winner)` keys a prize so it's paid once, for example with laravel-rewards.
+A period's key is its start, from the schedule, so every server writes into the same period with
+no coordination, and a write after the reset lands in the new period. `leaderboard:end-periods`
+runs every minute on one server and sends `PeriodEnded` with the top `winners` once a period's
+end is `LEADERBOARD_END_GRACE_SECONDS` (60) past, at least once: `event.key(&winner)` keys a prize
+so it's paid once, for example with laravel-rewards.
 
 ```rust,no_run
 # use laravel::event::{Event, listener};
@@ -180,8 +180,15 @@ async fn pay_prizes(event: Event<PeriodEnded>) -> laravel::Result<()> {
 }
 ```
 
-`leaderboard:prune` runs daily and deletes the periods older than a board's `keep_periods(n)`,
-once they've been announced.
+- A listener's error keeps the period unannounced, with the error in its `last_error`, and it's
+  sent again after a backoff: a minute, doubling up to 32. The run sends the other periods, then
+  fails naming each one that failed, so the scheduler reports it. `event.period.attempts` counts
+  the tries, 1 the first time.
+- A period of a board that's no longer defined, or of an organization that's gone, is marked
+  announced without an event, with a warning in the log.
+- `leaderboard:prune` runs daily and deletes the periods older than a board's newest
+  `keep_periods(n)`, with their records, once they've been announced; never one that hasn't.
+- The commands print `Periods ended: 1.` and `Periods pruned: 1, with 40 records.`
 
 ## HTTP routes
 
@@ -200,17 +207,49 @@ let provider = LeaderboardServiceProvider::new()
     .routes::<User>();
 ```
 
-_Steps 2 and 4._
+| Route | Who | Answers |
+| --- | --- | --- |
+| `GET /leaderboards/{board}?page=1&per_page=25` | anyone | `{data: [standing, ..], page, per_page}` |
+| `GET /leaderboards/{board}/me` | the signed-in player | `{data: standing}`, or `404 not_ranked` |
+| `GET /leaderboards/{board}/around-me?n=5` | the signed-in player | `{data: [standing, ..]}`, `[]` without a score |
+| `POST /leaderboards/{board}/me` `{score, subscore?, metadata?}` | the signed-in player, on a board that isn't authoritative | `{data: {record, changed, rank}}` |
+| `POST /leaderboards/{board}/scores` `{player, score, subscore?, metadata?}` | a game server, with a key of `LEADERBOARD_SERVER_KEYS` | `{data: {record, changed, rank}}` |
 
-| Route | Who |
-| --- | --- |
-| `GET /leaderboards/{board}?page=1&per_page=25` | anyone |
-| `GET /leaderboards/{board}/me`, `GET /leaderboards/{board}/around-me?n=5` | the signed-in player |
-| `POST /leaderboards/{board}/me` `{score, subscore?, metadata?}` | the signed-in player, on a board that isn't authoritative |
-| `POST /leaderboards/{board}/scores` `{player, score, ..}` | a game server, with `Authorization: Bearer` and a key of `LEADERBOARD_SERVER_KEYS` |
+- A standing is `{rank, owner_id, name, score, subscore, metadata, reached_at}`, `name` from
+  `leaderboard_name()`, `null` for another kind of owner than the routes' player. The reads take
+  `?period=previous` or a period's key. A number out of range goes to its nearest bound
+  (`per_page` 1 to 100, `n` 0 to 100), and one that isn't a number to its default.
+- The player's routes are in the `web` group, where the app's session guard signs the player in.
+  A browser's `POST` needs its CSRF token: send the `XSRF-TOKEN` cookie back as `X-XSRF-TOKEN`,
+  as Axios does. A game client that signs in with a bearer token instead needs the app's own
+  `RequestGuard` (Laravel Rust 0.3 has no Sanctum) in a middleware of the `web` group, and the
+  player's `POST` route excepted from `PreventRequestForgery`, as a client with no session has no
+  token to send; that drops the check for browser sessions on that route too.
+- The player's `POST` is refused in this order: `401` for a guest, `404 unknown_board`,
+  `403 authoritative_board`, `429` past `LEADERBOARD_PLAYER_SUBMITS_PER_MINUTE` (10) for that
+  player on that board, `422` for a body of the wrong type, then the submission's own refusals
+  (`422 score_out_of_range`, too much metadata).
 
-The reads take `?period=previous` or a period's key. The submissions are rate-limited per player
-and per server key.
+The servers' route is in no group: no session, no CSRF. A game server sends its key as a bearer
+token and asks for JSON, or its refusals come as error pages:
+
+```sh
+curl https://example.com/leaderboards/speedrun/scores \
+  -H "Authorization: Bearer $LEADERBOARD_SERVER_KEY" -H "Accept: application/json" \
+  -H "Content-Type: application/json" -d '{"player": 42, "score": 93512, "subscore": 3}'
+# {"data": {"record": {"score": 93512, ..}, "changed": true, "rank": 4}}
+```
+
+- `LEADERBOARD_SERVER_KEYS` is comma-separated, so a key can be rotated, each 32 characters or
+  more. A key is compared whole with every key, in constant time.
+- It's refused in this order: `401 unknown_server_key` (one answer for a wrong key, none, or none
+  set), with the `organization` feature a `500` when no organization is current
+  ([Organizations](#organizations)), `429` past `LEADERBOARD_SERVER_SUBMITS_PER_MINUTE` (600) for
+  that key across boards, `422` for a body of the wrong type, `422 invalid_leaderboard_input` for
+  a `player` no row has, `404 unknown_board`, then the submission's own. A server may write an
+  authoritative board.
+- **The rate limits need a shared cache store** (`CACHE_STORE=database` or `redis`): the memory
+  store counts on each server alone.
 
 ## When a call is refused
 
@@ -233,19 +272,38 @@ the developer's message, which says what to do in code, goes to the log.
 
 ```rust,no_run
 # async fn example(user: impl laravel_leaderboard::HasScores) {
-laravel_leaderboard::testing::assert_score(&user, "weekly-kills", 120).await;
-laravel_leaderboard::testing::assert_rank(&user, "weekly-kills", 1).await;
+use laravel_leaderboard::testing;
+
+testing::assert_score(&user, "weekly-kills", 120).await;
+testing::assert_rank(&user, "weekly-kills", 1).await;
+testing::assert_not_ranked(&user, "weekly-kills").await;
+testing::end_periods().await;                       // PeriodEnded for a period a test travelled past
 # }
 ```
 
-_Step 4._
+The assertions read the current period in the current organization, and panic saying what they
+found: `users 7 on "weekly-kills" in 2026-12-14T00:00Z has the score 90, not 120`. `end_periods`
+runs `leaderboard:end-periods` as if the grace had passed, and panics with a listener's error; a
+period whose listener failed still waits out its backoff, so travel past it to send it again.
 
 ## Organizations
 
 With the `organization` feature, records and periods belong to the current laravel-organization
 `Organization`, so each organization has boards of its own: its own records, ranks and seasons,
-with the app's board definitions. laravel-organization's guard refuses an app's own read of the
-tables without the scope: read them with `Record::scoped()`.
+with the app's board definitions. `PeriodEnded` goes out once per organization and period, and
+its listeners run in that organization. laravel-organization's guard refuses an app's own read of
+the tables without the scope: read them with `Record::scoped()`.
+
+- The routes run in the request's current organization: put laravel-organization's
+  `IdentifyOrganization` in the `web` group for the player's routes. In laravel-organization 0.2
+  it needs a signed-in member, so guests are refused, the public top included.
+- **The servers' route fails closed**: with no organization current it answers `500
+  leaderboard_misconfigured`, saying to put a global middleware in front of it that makes the
+  server's organization current; it never writes a server's score outside an organization.
+- laravel-organization 0.3, being built, adds `IdentifyOrganization::guests()`, which picks the
+  organization by subdomain or header without a signed-in user, for the servers' route and for
+  guests on the top. This README will show it once 0.3 is out.
+- The player's rate limit is per board and player across organizations, and the server's per key.
 
 ## Many servers at once
 
@@ -253,11 +311,15 @@ tables without the scope: read them with `Record::scoped()`.
   `CASE` in the upsert's update, and adding up is `score + excluded.score`, so two servers that
   write one record at once never lose a write.
 - A period's key comes from the schedule, so writes after the boundary land in the new period on
-  every server.
+  every server, and `PeriodEnded` waits out a grace for a server whose clock is a little behind.
 - `PeriodEnded` is claimed in the database with one conditional update, on top of the
   scheduler's `on_one_runner()`, so it isn't sent twice when the cache isn't shared, and no
   cache lock is needed (Laravel Rust 0.3.0's deadlocks on MySQL).
-- The tests race eight servers on one record on SQLite, PostgreSQL 16 and MySQL 8.4.
+- A rank leaves out the record's own row, so a submission's answer ranks its own write even when
+  another server raised the record since.
+- The tests run eight servers on one database: every write mode at once while others read ranks,
+  across a week's end that half their clocks are past, and the end task on all eight at once, on
+  SQLite, PostgreSQL 16 and MySQL 8.4.
 
 ## Limits
 
@@ -267,6 +329,8 @@ tables without the scope: read them with `Record::scoped()`.
 - **A total that adds up past `i64`** fails on PostgreSQL and MySQL, and SQLite keeps it as a
   float: bound a board that adds up with `max(..)`.
 - **A tie of everything** (score, subscore and the microsecond) goes to the older record.
+- **A listener that runs longer than a minute** can see its event again from another server: key
+  what it pays with `event.key(..)`.
 - **No MariaDB**: the upserts read the incoming row as `excluded`, a row alias MariaDB doesn't have.
 
 ## Testing the crate

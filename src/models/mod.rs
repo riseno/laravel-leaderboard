@@ -5,7 +5,7 @@ pub(crate) mod leaderboard;
 pub(crate) mod owner;
 pub(crate) mod period;
 pub(crate) mod ranking;
-mod reads;
+pub(crate) mod reads;
 mod record;
 mod seasons;
 mod submit;

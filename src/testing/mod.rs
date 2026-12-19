@@ -8,6 +8,7 @@ pub use periods::end_periods;
 use crate::models::leaderboard::Resolved;
 use crate::models::owner::Owner;
 use crate::models::ranking;
+use crate::models::reads::record_of;
 use crate::{HasScores, Leaderboard, Record};
 
 /// Panics unless `owner`'s record on `board`, in its current period and the current
@@ -80,10 +81,7 @@ async fn record<M: HasScores>(owner: &M, board: &str) -> (Resolved, Option<Recor
         "{} {} on {board:?} in {}",
         owner.kind, owner.id, resolved.period
     );
-    let record = resolved
-        .records()
-        .filter(Record::owner_type.eq(owner.kind) & Record::owner_id.eq(owner.id))
-        .first()
+    let record = record_of(&resolved, &owner)
         .await
         .unwrap_or_else(|error| panic!("{who}'s record couldn't be read: {error}"));
     (resolved, record, who)

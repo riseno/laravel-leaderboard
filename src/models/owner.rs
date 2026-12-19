@@ -1,25 +1,30 @@
+use laravel::db::{self, col};
 use laravel::model::Model;
 
-use crate::integrations::organization::current_organization;
-
-/// Whose record: the model's table and key, and the organization whose boards it's on, `0`
-/// outside one.
+/// Whose record: the model's table and key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Owner {
     pub(crate) kind: &'static str,
     pub(crate) id: i64,
-    pub(crate) organization: i64,
 }
 
 impl Owner {
-    /// The owner of `model`'s records, in the current organization.
+    /// The owner of `model`'s records.
     pub(crate) fn of<M: HasScores>(model: &M) -> Self {
         Self {
             kind: M::META.table,
             id: M::META.key.get(model).to_i64(),
-            organization: current_organization(),
         }
     }
+}
+
+/// The `M` whose key is `id`, as a record names its owner.
+pub(crate) async fn find<M: HasScores>(id: i64) -> laravel::Result<Option<M>> {
+    // ponytail: the default connection's table, which is the model's unless it names another.
+    db::table(M::META.table)
+        .filter(col(M::META.key.name()).eq(id))
+        .first::<M>()
+        .await
 }
 
 /// The key of a model that holds scores: the `u64` that `laravel new` generates, or an `i64`. A

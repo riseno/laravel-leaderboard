@@ -55,6 +55,10 @@ async fn keeps_the_best_with_ties_to_the_subscore_then_to_who_reached_it_first()
         "the metadata stays with the best"
     );
     assert_eq!(worse.record.reached_at, first.record.reached_at);
+    assert_eq!(
+        worse.record.updated_at, first.record.updated_at,
+        "a submission that isn't better changes nothing"
+    );
 
     cluster.travel_to("2026-12-19T10:02:00Z");
     let tie = cluster
@@ -62,6 +66,7 @@ async fn keeps_the_best_with_ties_to_the_subscore_then_to_who_reached_it_first()
         .await;
     assert!(!tie.changed, "a tie keeps the record that reached it first");
     assert_eq!(tie.record.reached_at, first.record.reached_at);
+    assert_eq!(tie.record.updated_at, first.record.updated_at);
 
     cluster.travel_to("2026-12-19T10:03:00Z");
     let subscore = cluster
@@ -78,8 +83,11 @@ async fn keeps_the_best_with_ties_to_the_subscore_then_to_who_reached_it_first()
     assert_eq!((subscore.record.score, subscore.record.subscore), (10, 2));
     assert_eq!(subscore.record.metadata, json!({ "map": "nuke" }));
     assert_eq!(
-        subscore.record.reached_at,
-        "2026-12-19T10:03:00Z".parse().unwrap()
+        (subscore.record.reached_at, subscore.record.updated_at),
+        (
+            "2026-12-19T10:03:00Z".parse().unwrap(),
+            "2026-12-19T10:03:00Z".parse().unwrap()
+        )
     );
 
     cluster.travel_to("2026-12-19T10:04:00Z");
@@ -95,6 +103,10 @@ async fn keeps_the_best_with_ties_to_the_subscore_then_to_who_reached_it_first()
         (11, 0)
     );
     assert_eq!(lower_subscore.record.metadata, json!({}));
+    assert_eq!(
+        lower_subscore.record.updated_at,
+        "2026-12-19T10:04:00Z".parse().unwrap()
+    );
 
     cluster
         .on(0, async || assert_eq!(records("kills").await.len(), 1))
