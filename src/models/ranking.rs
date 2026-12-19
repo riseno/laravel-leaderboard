@@ -22,11 +22,12 @@ pub(crate) fn ordered(records: db::Builder<Record>, sort: Sort) -> db::Builder<R
         .order_by(Record::id.asc())
 }
 
-/// `record`'s rank among `resolved`'s records: 1 + how many are better, an indexed count.
+/// `record`'s rank among `resolved`'s records: 1 + how many others are better, an indexed count.
+/// Its own row is left out, as another server may have raised it since `record` was read.
 pub(crate) async fn rank(resolved: &Resolved, record: &Record) -> laravel::Result<u64> {
     let above = resolved
         .records()
-        .filter(better(record, resolved.defined.board.sort))
+        .filter(Record::id.ne(record.id) & better(record, resolved.defined.board.sort))
         .count()
         .await?;
     Ok(above + 1)
