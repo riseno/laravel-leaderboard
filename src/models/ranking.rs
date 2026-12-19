@@ -8,10 +8,6 @@ use crate::models::leaderboard::Resolved;
 use crate::{Record, Sort};
 
 /// `records`, best first.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "steps 2 and 3 read the top with it")
-)]
 pub(crate) fn ordered(records: db::Builder<Record>, sort: Sort) -> db::Builder<Record> {
     let records = match sort {
         Sort::Descending => records
@@ -27,7 +23,6 @@ pub(crate) fn ordered(records: db::Builder<Record>, sort: Sort) -> db::Builder<R
 }
 
 /// `record`'s rank among `resolved`'s records: 1 + how many are better, an indexed count.
-#[cfg_attr(not(test), expect(dead_code, reason = "steps 2 and 4 rank with it"))]
 pub(crate) async fn rank(resolved: &Resolved, record: &Record) -> laravel::Result<u64> {
     let above = resolved
         .records()

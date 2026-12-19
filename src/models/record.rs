@@ -102,7 +102,6 @@ pub struct Standing {
 }
 
 impl Standing {
-    #[expect(dead_code, reason = "steps 2 and 3 rank with it")]
     pub(crate) const fn new(rank: u64, record: Record) -> Self {
         Self { rank, record }
     }
