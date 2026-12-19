@@ -191,17 +191,14 @@ pub(crate) struct Resolved {
     /// current period.
     pub(crate) now: Timestamp,
     /// The period's key.
-    #[cfg_attr(not(test), expect(dead_code, reason = "steps 2 and 3 read it"))]
     pub(crate) period: String,
     pub(crate) organization: i64,
-    #[cfg_attr(not(test), expect(dead_code, reason = "step 2 reads it"))]
     pub(crate) only: Option<Only>,
 }
 
 impl Resolved {
     /// The board's records in the period, in the organization, narrowed by `only`: a query with
     /// no order, for [`ranking`](crate::models::ranking) to order.
-    #[cfg_attr(not(test), expect(dead_code, reason = "steps 2 and 3 read with it"))]
     pub(crate) fn records(&self) -> db::Builder<Record> {
         let records = Record::query().filter(
             Record::organization_id.eq(self.organization)
