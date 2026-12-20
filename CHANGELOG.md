@@ -2,8 +2,9 @@
 
 ## 0.1.1
 
-Unreleased, for `laravel-rust` 0.4.0. Run `laravel migrate` after updating: one new table,
-`leaderboard_submission_keys`.
+Released on 2026-12-20, for `laravel-rust` 0.4.0.
+
+Upgrading: run `laravel migrate` after updating. One new table, `leaderboard_submission_keys`.
 
 - laravel-organization's `DatabasePerOrganization` works: `laravel_leaderboard::migrations()`
   gives each organization's database the package's tables, and the owners (the routes' names,
