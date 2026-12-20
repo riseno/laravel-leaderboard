@@ -1,10 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
 
-0.1.0, the first version: leaderboards for Laravel Rust 0.3 (pin a new `laravel new` app's
-`laravel-rust` to `=0.3.0`), on SQLite, PostgreSQL and MySQL, safe on any number of servers. The [README](README.md) shows each part and
-[docs/api.md](docs/api.md) lists every item.
+Released on 2026-12-20, for `laravel-rust` 0.4.0.
+
+The first version: leaderboards for Laravel Rust 0.4, on SQLite, PostgreSQL and MySQL, safe on any
+number of servers. The [README](README.md) shows each part and [docs/api.md](docs/api.md) lists
+every item.
 
 - Boards defined in code on `LeaderboardServiceProvider`: descending or ascending, keeping the
   best or the latest or adding up, bounded by `min` and `max` and `subscore_min` and
@@ -37,3 +39,14 @@
 - `laravel_leaderboard::testing` assertions, naming the test's line, and `end_periods()`; errors
   with a status, a player's message and a JSON body, `SubscoreOutOfRange` with the subscore and its
   bounds.
+- On MySQL, `board`, `period` and `owner_type` are `utf8mb4_0900_bin` columns, so a period key
+  compares exactly (`ALL`, `All` and `all ` aren't the period `all`), where MySQL's default
+  collation, `utf8mb4_0900_ai_ci`, merges them; PostgreSQL and SQLite already compare bytes.
+- Documented: laravel-organization 0.3's `IdentifyOrganization::guests()` in front of the top, and
+  what it doesn't do for the servers' route.
+
+### Forced by Laravel Rust 0.4
+
+Nothing in the package's API changed. An app's `RequestGuard` for `.tokens::<G>()` takes
+`request: &mut Request` in 0.4, which the README's recipe shows. The package takes `cronexpr` 2,
+the version Laravel Rust 0.4's scheduler uses.

@@ -138,7 +138,7 @@ impl LeaderboardServiceProvider {
     /// impl RequestGuard for GameTokens {
     ///     type User = User;
     ///
-    ///     async fn user(&self, request: &Request) -> laravel::Result<Option<User>> {
+    ///     async fn user(&self, request: &mut Request) -> laravel::Result<Option<User>> {
     ///         # let _ = request;
     ///         // look up a hash of request.bearer_token()
     ///         # Ok(None)

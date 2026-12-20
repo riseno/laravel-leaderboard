@@ -11,8 +11,6 @@ homepage = "https://packages.atomesh.io/packages/laravel-leaderboard"
 keywords = ["leaderboard", "gamedev", "laravel", "ranking", "scores"]
 categories = ["game-development", "web-programming", "database"]
 exclude = [".env", "*.sqlite*"]
-# Pass 1: no release until the owner approves one.
-publish = false
 
 [package.metadata.docs.rs]
 # Models need a database driver to build.
@@ -27,10 +25,10 @@ organization = ["dep:laravel-organization"]
 # that crate is out.
 
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database"] }
-laravel-organization = { version = "0.2", optional = true }
+laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database"] }
+laravel-organization = { version = "0.3", optional = true }
 # Already in laravel-rust's tree, as its scheduler's cron parser: a board's reset schedule.
-cronexpr = "1.7"
+cronexpr = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Already in laravel-rust's tree, which doesn't export them: the servers' route compares a key's
@@ -41,5 +39,5 @@ thiserror = "2"
 tracing = "0.1"
 
 [dev-dependencies]
-laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-sqlite"] }
+laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

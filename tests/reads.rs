@@ -318,6 +318,28 @@ async fn previous_and_period_read_another_period() {
 }
 
 #[tokio::test]
+async fn a_period_key_matches_exactly_whatever_the_databases_collation() {
+    let cluster = cluster(1).await;
+    cluster
+        .on(0, async || {
+            let ada = user("Ada").await;
+            let kills = Leaderboard::of("kills");
+            kills.submit(&ada, 5).await.unwrap();
+            assert_eq!(kills.period("all").count().await.unwrap(), 1);
+            // MySQL's default collation, utf8mb4_0900_ai_ci, reads these as "all".
+            for spelling in ["ALL", "All", "all "] {
+                assert_eq!(
+                    kills.period(spelling).count().await.unwrap(),
+                    0,
+                    "{spelling:?}"
+                );
+                assert_eq!(kills.period(spelling).rank_of(&ada).await.unwrap(), None);
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn an_unknown_board_is_refused_by_every_read() {
     let cluster = cluster(1).await;
     cluster

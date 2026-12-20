@@ -254,8 +254,10 @@ organization and pass the guard's opt-out, as their unique keys start with `orga
   request.
 - `leaderboard:end-periods` runs each period as its organization (`Organization::execute`), so
   `PeriodEnded`'s listeners see it; the prune goes through every organization.
-- laravel-organization 0.3's `IdentifyOrganization::guests()` (not out yet) will make an
-  organization current without a signed-in user, for the servers' route and guests' reads.
+- `.middleware(IdentifyOrganization::guests())` (laravel-organization 0.3) makes an organization
+  current without a signed-in user, from the request's domain, subdomain, path or header, so
+  guests can read the top; a request that names none is a `404`. It doesn't bind a server's key to
+  an organization: the servers' route still needs middleware that takes it from the key.
 
 ## Errors
 

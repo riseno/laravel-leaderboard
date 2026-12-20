@@ -101,7 +101,7 @@ async fn studio_of_its_key(request: Request, next: Next) -> Response {
 /// Studios' boards: `IdentifyOrganization` in front of the routes only, by the `X-Organization`
 /// header, for browsers and game clients with tokens; game servers' studios from their keys; and
 /// a page of the app's own for guests.
-fn studios(url: &str) -> ApplicationBuilder {
+fn studios(url: &str, identify: IdentifyOrganization) -> ApplicationBuilder {
     application(url)
         .with_envs([
             ("ORGANIZATION_PROJECTS", "false"),
@@ -123,7 +123,7 @@ fn studios(url: &str) -> ApplicationBuilder {
                 boards()
                     .routes::<User>()
                     .tokens::<GameTokens>()
-                    .middleware(IdentifyOrganization),
+                    .middleware(identify),
             );
         })
         .with_routing(|routing, _| {
@@ -157,7 +157,7 @@ async fn two_studios() -> (User, User, User) {
 
 #[tokio::test]
 async fn a_studios_server_scores_and_its_top_names_only_its_own_members() {
-    let cluster = cluster_with(1, |url, _| studios(url)).await;
+    let cluster = cluster_with(1, |url, _| studios(url, IdentifyOrganization)).await;
     let (ana, wiley, gus) = cluster.on(0, two_studios).await;
     let app = cluster.app();
     let server = |key: &str, player: u64, score: i64| {
@@ -227,7 +227,7 @@ async fn a_studios_server_scores_and_its_top_names_only_its_own_members() {
 
 #[tokio::test]
 async fn identify_organization_guards_the_routes_alone_for_browsers_and_tokens() {
-    let cluster = cluster_with(1, |url, _| studios(url)).await;
+    let cluster = cluster_with(1, |url, _| studios(url, IdentifyOrganization)).await;
     let (_, wiley, gus) = cluster.on(0, two_studios).await;
     let app = cluster.app();
 
@@ -274,4 +274,44 @@ async fn identify_organization_guards_the_routes_alone_for_browsers_and_tokens()
         .json(json!({ "score": 70 }))
         .await
         .assert_status(403);
+}
+
+#[tokio::test]
+async fn guests_read_a_studios_top_through_identify_organization_guests() {
+    let cluster = cluster_with(1, |url, _| studios(url, IdentifyOrganization::guests())).await;
+    let (_, wiley, gus) = cluster.on(0, two_studios).await;
+    let app = cluster.app();
+    let top = |studio: Option<&str>| {
+        let request = app
+            .get("/leaderboards/kills")
+            .header("accept", "application/json");
+        match studio {
+            Some(slug) => request.header("x-organization", slug),
+            None => request,
+        }
+    };
+    cluster
+        .on(0, async || {
+            for (id, player, score) in [(1, &wiley, 70), (2, &gus, 90)] {
+                let studio = Organization::find(id).await.unwrap().unwrap();
+                studio
+                    .execute(|| Leaderboard::of("kills").submit(player, score))
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+
+    // No one is signed in; the header says which studio's top.
+    top(Some("acme"))
+        .await
+        .assert_ok()
+        .assert_json(json!({ "data": [{ "owner_id": wiley.id, "name": "Wiley", "score": 70 }] }));
+    top(Some("globex"))
+        .await
+        .assert_ok()
+        .assert_json(json!({ "data": [{ "owner_id": gus.id, "name": "Gus", "score": 90 }] }));
+    // A request that names no studio, or one that doesn't exist, is laravel-organization's 404.
+    top(None).await.assert_status(404);
+    top(Some("nowhere")).await.assert_status(404);
 }

@@ -275,7 +275,7 @@ async fn pay_prizes(event: Event<PeriodEnded>) -> laravel::Result<()> {
   `name` from `HasScores::leaderboard_name`, the page's owners loaded in one query.
 - The signed-in player is the app's authenticated `M`, through its own guard; a request without
   one gets `401`. A game client with a bearer token needs the app's guard for it (Laravel Rust
-  0.3 has no Sanctum; the README has a recipe).
+  Laravel Rust has no Sanctum; the README has a recipe).
 - The submit routes answer `{"record": .., "changed": bool, "rank": u64}`.
 - A refusal is the package's JSON error body, as every error is.
 - The owner chose both submit routes on 2026-12-19: server keys from `LEADERBOARD_SERVER_KEYS` as
@@ -332,7 +332,7 @@ a client. A JSON request gets `{"message", "error", ..fields}`.
 - **`PeriodEnded` is claimed in the database**: `on_one_runner()` keeps the other servers from
   running the task in the same minute, and the lease is one conditional `UPDATE`, so a second
   server or a cache store that isn't shared can't send it twice. It doesn't use a cache lock,
-  which deadlocks on MySQL in Laravel Rust 0.3.0.
+  which deadlocks on MySQL in Laravel Rust 0.3.0 and 0.4.0.
 - The tests race many servers on one record and one rollover on SQLite, PostgreSQL 16 and
   MySQL 8.4.
 

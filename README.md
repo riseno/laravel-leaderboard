@@ -54,20 +54,14 @@ Every type, method, error, setting and table is in the [reference](docs/api.md).
 
 ## Install
 
-It needs Laravel Rust 0.3. `laravel new` makes an app on the newest Laravel Rust, 0.4 since
-2026-12-16, so pin the app's `laravel-rust` line to 0.3.0, keeping the features it lists; a new
-0.4 app builds on 0.3.0 as it is:
+It needs Laravel Rust 0.4, which `laravel new` makes an app on. Add the package next to the app's
+`laravel-rust` line:
 
 ```toml
 [dependencies]
-laravel-rust = { version = "=0.3.0", features = ["database-postgres", "redis", "sqs"] }
 laravel-leaderboard = "0.1"
 # boards per laravel-organization organization: features = ["organization"]
 ```
-
-Without the pin Cargo builds both, and the build fails inside `laravel-rust-database-0.3.0` with
-`non-exhaustive patterns: type &mut DriverConn is non-empty`: the package's 0.3.0 gets no
-database driver, as the app turned one on for 0.4 only.
 
 ```rust,no_run
 # use laravel::Application;
@@ -286,7 +280,7 @@ curl https://example.com/leaderboards/speedrun/scores \
 ### Game clients with tokens
 
 A game client that signs in with a bearer token, not a session, needs the app's own
-`RequestGuard` (Laravel Rust 0.3 has no Sanctum). Give it to `.tokens::<G>()`, which registers the
+`RequestGuard` (Laravel Rust has no Sanctum). Give it to `.tokens::<G>()`, which registers the
 top and the player's routes again in the `api` group, as Laravel's API routes are: under its `/api`
 prefix, with no session, no cookie and no CSRF token, each behind `Authenticate::via::<G>()`.
 
@@ -310,7 +304,7 @@ pub struct GameTokens;
 impl RequestGuard for GameTokens {
     type User = User;
 
-    async fn user(&self, request: &Request) -> laravel::Result<Option<User>> {
+    async fn user(&self, request: &mut Request) -> laravel::Result<Option<User>> {
         # let _ = request;
         // look up a hash of request.bearer_token()
         # Ok(None)
@@ -362,7 +356,7 @@ before.
 # pub struct GameTokens;
 # impl laravel::auth::RequestGuard for GameTokens {
 #     type User = User;
-#     async fn user(&self, _: &laravel::http::Request) -> laravel::Result<Option<User>> { Ok(None) }
+#     async fn user(&self, _: &mut laravel::http::Request) -> laravel::Result<Option<User>> { Ok(None) }
 # }
 use laravel::auth::Authenticate;
 use laravel::http::middleware::PreventRequestForgery;
@@ -440,7 +434,7 @@ listener's error; a period whose listener failed still waits out its backoff, so
 send it again.
 
 Test a game client with its token alone, `app.post(..).token(&token)`, never with `acting_as`:
-Laravel Rust 0.3's test client lets the user `acting_as` gives through `Authenticate::via::<G>()`
+Laravel Rust 0.4's test client lets the user `acting_as` gives through `Authenticate::via::<G>()`
 whatever `G` says, so `.acting_as(&player).token("not-a-token")` passes where a real client's is a
 `401`.
 
@@ -462,14 +456,15 @@ use laravel_organization::IdentifyOrganization;
 let provider = LeaderboardServiceProvider::new()
     .board(Leaderboard::define("weekly-kills"))
     .routes::<User>()
-    .middleware(IdentifyOrganization);
+    .middleware(IdentifyOrganization);                  // or ::guests(), to let guests read the top
 # }
 ```
 
 - The routes run in the request's current organization: put `IdentifyOrganization` in front of
   them with `.middleware(..)`, so the app's other pages, a login page among them, stay a guest's.
-  In laravel-organization 0.2 it needs a signed-in member, so guests are refused the top. On the
-  [token routes](#game-clients-with-tokens) it runs after the guard, so it sees the token's player.
+  `IdentifyOrganization` needs a signed-in member, so guests are refused the top (see `guests()`
+  below). On the [token routes](#game-clients-with-tokens) it runs after the guard, so it sees
+  the token's player.
 - **The routes take and name only members.** The servers' route refuses a `player` who isn't a
   member of the current organization with the same `422` as a player no row has, so a key can't
   probe another organization's users; the reads name only the organization's members, and show
@@ -519,10 +514,12 @@ impl Middleware for StudioServers {
 # }
 ```
 
-- laravel-organization 0.3, being built, adds `IdentifyOrganization::guests()`, which picks the
-  organization by subdomain or header without a signed-in user, for the servers' route and for
-  guests on the top. This README will show it once 0.3 is out, with keys bound to an
-  organization, so a key is configured once.
+- laravel-organization 0.3's `IdentifyOrganization::guests()` finds the organization by its
+  domain, subdomain, path or header without a signed-in user, so guests can read an organization's
+  top. Give it to `.middleware(..)` in place of `IdentifyOrganization`: a request that names no
+  organization, or one that doesn't exist, is a `404`. It doesn't fix the servers' route: a game
+  server sends the header, subdomain or host that `guests()` reads, so a key holder could pick any
+  organization. Keep the middleware above that makes an organization current from the key.
 - The player's rate limit is per board and player across organizations, and the server's per key.
 
 ## Many servers at once
@@ -534,7 +531,7 @@ impl Middleware for StudioServers {
   every server, and `PeriodEnded` waits out a grace for a server whose clock is a little behind.
 - `PeriodEnded` is claimed in the database with one conditional update, on top of the
   scheduler's `on_one_runner()`, so it isn't sent twice when the cache isn't shared, and no
-  cache lock is needed (Laravel Rust 0.3.0's deadlocks on MySQL).
+  cache lock is needed (Laravel Rust's database cache lock deadlocks on MySQL).
 - A rank leaves out the record's own row, so a submission's answer ranks its own write even when
   another server raised the record since.
 - The tests run eight servers on one database: every write mode at once while others read ranks,

@@ -53,7 +53,7 @@ pub struct GameTokens;
 impl RequestGuard for GameTokens {
     type User = User;
 
-    async fn user(&self, request: &laravel::http::Request) -> laravel::Result<Option<User>> {
+    async fn user(&self, request: &mut laravel::http::Request) -> laravel::Result<Option<User>> {
         let id = request
             .bearer_token()
             .and_then(|token| token.strip_prefix("game-token-"))
