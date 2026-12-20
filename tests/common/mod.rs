@@ -148,24 +148,33 @@ impl Cluster {
 impl Drop for Cluster {
     fn drop(&mut self) {
         match &self.database {
+            // With laravel-organization's database for each organization, theirs are beside it,
+            // `{name}_organization{id}.sqlite`.
             Database::File(file) => {
-                for suffix in ["", "-wal", "-shm"] {
-                    let _ = std::fs::remove_file(format!("{file}{suffix}"));
+                let path = std::path::Path::new(file);
+                let ours = path.file_stem().unwrap_or_default().to_string_lossy();
+                let ours = [format!("{ours}.sqlite"), format!("{ours}_organization")];
+                let entries = path
+                    .parent()
+                    .and_then(|directory| directory.read_dir().ok());
+                for entry in entries.into_iter().flatten().flatten() {
+                    let name = entry.file_name();
+                    if ours
+                        .iter()
+                        .any(|ours| name.to_string_lossy().starts_with(ours.as_str()))
+                    {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
                 }
             }
             // A runtime of its own, as `Drop` can't await, connected to the server's own
-            // database, as a database can't be dropped from inside it.
+            // database, as a database can't be dropped from inside it; and its organizations'
+            // databases, `{name}_organization{id}`.
             Database::Server(server, name) => {
                 let (server, name) = (server.clone(), name.clone());
                 let dropped = std::thread::spawn(move || {
-                    let (maintenance, sql) = if server.starts_with("postgres") {
-                        (
-                            "postgres",
-                            format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"),
-                        )
-                    } else {
-                        ("mysql", format!("DROP DATABASE IF EXISTS `{name}`"))
-                    };
+                    let postgres = server.starts_with("postgres");
+                    let maintenance = if postgres { "postgres" } else { "mysql" };
                     let app = Application::configure()
                         .for_testing(env!("CARGO_MANIFEST_DIR"))
                         .with_env("DATABASE_URL", format!("{server}/{maintenance}"))
@@ -175,10 +184,31 @@ impl Drop for Cluster {
                         .build()
                         .expect("a runtime to drop the database");
                     runtime.block_on(app.scope(async || {
-                        db::default_connection()?
-                            .query(db::AssertSqlSafe(sql))
-                            .statement()
-                            .await
+                        let connection = db::default_connection()?;
+                        let listed = if postgres {
+                            "SELECT datname::text AS name FROM pg_database WHERE datname LIKE $1"
+                        } else {
+                            "SELECT schema_name AS name FROM information_schema.schemata WHERE schema_name LIKE ?"
+                        };
+                        let mut names = vec![name.clone()];
+                        for row in connection
+                            .query(listed)
+                            .bind(format!("{name}_organization%"))
+                            .select()
+                            .await?
+                            .iter()
+                        {
+                            names.push(row.try_get("name")?);
+                        }
+                        for name in names {
+                            let sql = if postgres {
+                                format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)")
+                            } else {
+                                format!("DROP DATABASE IF EXISTS `{name}`")
+                            };
+                            connection.query(db::AssertSqlSafe(sql)).statement().await?;
+                        }
+                        Ok::<_, laravel::Error>(())
                     }))
                 });
                 if let Ok(Err(error)) = dropped.join() {

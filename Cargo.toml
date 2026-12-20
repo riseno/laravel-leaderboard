@@ -1,6 +1,6 @@
 [package]
 name = "laravel-leaderboard"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.99"
 description = "Leaderboards for Laravel Rust: boards defined in code, scores kept best, latest or added up in one upsert, ranks, the players around you, friends-only boards, and seasons that reset on a schedule with the past ones kept and a PeriodEnded event for prizes, safe on any number of servers."

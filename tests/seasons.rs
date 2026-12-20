@@ -709,6 +709,58 @@ async fn the_prune_keeps_the_newest_periods_and_never_one_not_yet_announced() {
 }
 
 #[tokio::test]
+async fn the_prune_forgets_a_submission_key_with_its_period_or_after_30_days() {
+    let cluster = cluster_with(1, |url, _| {
+        application(url).with_providers(|providers| {
+            providers.add(seasons());
+        })
+    })
+    .await;
+    cluster.travel_to("2026-12-01T10:00:00Z");
+    let taylor = cluster.on(0, async || user("Taylor").await).await;
+    let submit = async |board: &str, key: &str| {
+        cluster
+            .on(0, async || {
+                Leaderboard::of(board)
+                    .submit(&taylor, 10)
+                    .once(key)
+                    .await
+                    .unwrap()
+                    .changed
+            })
+            .await
+    };
+    submit("xp", "match-0").await;
+    for day in 1..=4 {
+        cluster.travel_to(&format!("2026-12-0{day}T10:00:00Z"));
+        submit("daily", &format!("match-{day}")).await;
+    }
+    cluster.travel_to("2026-12-04T12:00:00Z");
+    cluster
+        .on(0, laravel_leaderboard::testing::end_periods)
+        .await;
+    cluster.apps[0]
+        .command("leaderboard:prune")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Periods pruned: 2, with 2 records.")
+        .assert_error_output_contains("Submission keys pruned: 2.");
+
+    // 30 days on, the never-resetting board's key goes too, and its next delivery is written.
+    cluster.travel_to("2026-12-31T10:00:01Z");
+    cluster.apps[0]
+        .command("leaderboard:prune")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Submission keys pruned: 1.");
+    assert!(
+        !submit("daily", "match-4").await,
+        "a key of a kept period stays"
+    );
+    assert!(submit("xp", "match-0").await, "written again");
+}
+
+#[tokio::test]
 async fn the_commands_run_on_one_server_on_their_schedules() {
     let cluster = cluster(1).await;
     let listed = cluster.apps[0].command("schedule:list --json").await;

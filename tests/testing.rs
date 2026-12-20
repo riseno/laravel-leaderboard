@@ -218,4 +218,48 @@ mod organizations {
             })
             .await;
     }
+
+    #[tokio::test]
+    async fn in_organization_asserts_as_another_organization_from_outside_any() {
+        let cluster = cluster_with(1, |url, _| {
+            application(url)
+                .with_env("ORGANIZATION_PROJECTS", "false")
+                .with_providers(|providers| {
+                    providers.add(OrganizationServiceProvider::<User>::new());
+                    providers.add(boards());
+                })
+        })
+        .await;
+        let (bow, leith) = (organization(1, "Bow"), organization(2, "Leith"));
+        let ada = cluster
+            .on(0, async || {
+                let ada = user("Ada").await;
+                bow.execute(|| Leaderboard::of("kills").submit(&ada, 90))
+                    .await
+                    .unwrap();
+                assert_score(&ada, "kills", 90).in_organization(&bow).await;
+                assert_rank(&ada, "kills", 1).in_organization(&bow).await;
+                assert_not_ranked(&ada, "kills")
+                    .in_organization(&leith)
+                    .await;
+                ada
+            })
+            .await;
+
+        let line = line!() + 2;
+        let check = Box::pin(async move {
+            assert_score(&ada, "kills", 90)
+                .in_organization(&leith)
+                .await;
+        });
+        let message = panic_of(&cluster, check).await.unwrap();
+        assert!(
+            message.starts_with(&format!("{}:{line}:", file!())),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("has no record, so no score of 90"),
+            "{message}"
+        );
+    }
 }

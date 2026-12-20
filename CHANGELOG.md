@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.1.1
+
+Unreleased, for `laravel-rust` 0.4.0. Run `laravel migrate` after updating: one new table,
+`leaderboard_submission_keys`.
+
+- laravel-organization's `DatabasePerOrganization` works: `laravel_leaderboard::migrations()`
+  gives each organization's database the package's tables, and the owners (the routes' names,
+  `Standing::owners`, `Standing::to_json`, `record.owner::<M>()`, the servers' `player`) are read
+  from the central database. In 0.1.0 the first submission failed with `relation
+  "leaderboard_periods" does not exist`, and with the tables added by hand the top route with
+  `relation "users" does not exist`. The central database lists every organization's periods, so
+  `leaderboard:end-periods` and `leaderboard:prune` reach each organization's database, opening
+  only those with a period due.
+- `.once(key)` on a submission, for events that come at least once: a second submission with the
+  key, for the same owner and board, writes nothing and answers the first one's record with
+  `changed: false`. `leaderboard:prune` forgets a key after 30 days, or with its period, and
+  prints `Submission keys pruned: N.` after its periods line.
+- `submit_for::<M>(key, score)` submits for the `M` with that key without reading it.
+- `.in_organization(&organization)` on the `testing` assertions checks one as that organization,
+  in one line from a test with none current. The assertions return `testing::PendingAssertion`,
+  which awaits as before.
+- Docs: the README's middleware that makes a server's studio current runs the rest of the request
+  in `organization.execute(..)`, which a database for each organization needs; prizes with
+  laravel-rewards need its 0.2, on Laravel Rust 0.4.
+
 ## 0.1.0
 
 Released on 2026-12-20, for `laravel-rust` 0.4.0.

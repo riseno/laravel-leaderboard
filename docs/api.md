@@ -23,7 +23,8 @@ an example: `cargo doc --open --all-features --features laravel/database-sqlite`
 `use laravel_leaderboard::prelude::*;` brings `Leaderboard`, `Board`, `Sort`, `WriteMode`,
 `HasScores`, `Record`, `Standing`, `Submitted`, `LeaderboardPeriod`, `PeriodEnded`,
 `LeaderboardServiceProvider`, `LeaderboardConfig`, `Error` and the `LeaderboardError` checks.
-`OwnerKey`, `PendingSubmit` and `PendingTop` are at the crate's root.
+`OwnerKey`, `PendingSubmit` and `PendingTop` are at the crate's root, and with `organization`
+`migrations()`.
 
 ## Setup
 
@@ -84,14 +85,17 @@ Standing::to_json::<M>(&[Standing]) -> serde_json::Value    // as the routes sho
 ```
 
 A record's owner is the model's table (`owner_type`) and key (`owner_id`), so one board can rank
-users and teams, each as its own.
+users and teams, each as its own. The owners are read from the central database, with
+laravel-organization's `DatabasePerOrganization` too.
 
 ## Writing
 
 ```rust,ignore
 Leaderboard::of(name) -> Leaderboard                         // a name and a period; no I/O
 leaderboard.submit(&M, score: i64) -> PendingSubmit
+leaderboard.submit_for::<M>(key: M::Key, score: i64) -> PendingSubmit   // by key, the model not read
 PendingSubmit .subscore(i64) .metadata(serde_json::Value)    // awaits to Submitted
+PendingSubmit .once(key)                                     // once per owner, board and key
 Submitted { record: Record, changed: bool }
 ```
 
@@ -106,9 +110,16 @@ Submitted { record: Record, changed: bool }
 - It is one upsert in a transaction that reads the record back while it holds the row's lock.
 - Refused, writing nothing: a score outside the bounds (`ScoreOutOfRange`); a subscore outside
   its bounds (`SubscoreOutOfRange`); metadata over 4,096 bytes of JSON, a handle of a past period,
-  `i64::MIN` on a board that decrements, or a total that would add up past `i64` (`Invalid`,
-  naming the limit); an unknown board (`UnknownBoard`).
+  `i64::MIN` on a board that decrements, a total that would add up past `i64` (`Invalid`,
+  naming the limit), or a `once` key that's empty, over 128 characters or has a control
+  character (`Invalid`); an unknown board (`UnknownBoard`).
 - `metadata` is `{}` without one; `subscore` is 0.
+- `.once(key)`: the key is written with the record, in its transaction, so a second submission
+  with it for the same owner on the same board writes nothing and answers the record the first
+  left (in its period, after a reset too), `changed: false`. `leaderboard:prune` forgets a key
+  30 days after it was written, or with its period.
+- `submit_for::<M>(key, ..)` is `submit` for the `M` whose key is `key`, as `only::<M>(ids)`
+  takes keys; nothing checks a row has it.
 
 ## Reading
 
@@ -158,7 +169,7 @@ Registered and scheduled by the provider, each with `on_one_runner()`.
 | Command | When | What it does | Prints |
 | --- | --- | --- | --- |
 | `leaderboard:end-periods` | every minute | Claims each period whose end is the grace past with a 60-second lease, up to 100 a run, oldest first; sends `PeriodEnded`; marks it announced | `Periods ended: N.` |
-| `leaderboard:prune` | daily | Deletes the announced periods older than a board's newest `keep_periods(n)`, in each organization, their records 1,000 a statement, then the row | `Periods pruned: N, with M records.` |
+| `leaderboard:prune` | daily | Deletes the announced periods older than a board's newest `keep_periods(n)`, in each organization, their records 1,000 a statement and their submission keys, then the row; then the submission keys 30 days old | `Periods pruned: N, with M records.` then `Submission keys pruned: K.` |
 
 - A listener's error keeps the period unannounced, its error in `last_error` (one line, up to 1,000
   characters), and the period waits a backoff of 60 seconds doubling with each try, up to 32
@@ -228,10 +239,12 @@ tokens" middleware in place of `PreventRequestForgery`.
 assert_score(&M, board, score)      // the current period's record has that score
 assert_rank(&M, board, rank)
 assert_not_ranked(&M, board)
+PendingAssertion .in_organization(&Organization)   // with organization: as that organization
 end_periods()                       // runs leaderboard:end-periods now, past the grace
 ```
 
-The assertions read the current period in the current organization and panic saying where the
+The assertions read the current period in the current organization, or with `.in_organization(..)`
+as that organization (`Organization::execute`, so its database too), and panic saying where the
 test asked (`tests/players.rs:12:5: ..`) and what they found. `end_periods` panics with a
 listener's error, and doesn't skip a backoff. Test a game client with `.token(..)` alone: the test
 client's `acting_as` passes `Authenticate::via::<G>()` whatever `G` says.
@@ -254,6 +267,16 @@ organization and pass the guard's opt-out, as their unique keys start with `orga
   request.
 - `leaderboard:end-periods` runs each period as its organization (`Organization::execute`), so
   `PeriodEnded`'s listeners see it; the prune goes through every organization.
+- With `DatabasePerOrganization`, give its `.migrations(..)` `laravel_leaderboard::migrations()`:
+  each organization's records, periods and submission keys are in its database, and the owners
+  are read from the central one. The central database lists every organization's periods (a
+  submission writes its period's row there too): the end task opens only the databases of
+  organizations with a period due, ends them there, then copies each period's lease and
+  announcement onto the list, which drops a period whose organization or row is gone; the prune
+  goes through each listed organization's database. A request's middleware that picks an
+  organization runs the rest in `organization.execute(..)`: `make_current()` keeps the central
+  database. Submissions outside any organization land in the central database and have no
+  `PeriodEnded`.
 - `.middleware(IdentifyOrganization::guests())` (laravel-organization 0.3) makes an organization
   current without a signed-in user, from the request's domain, subdomain, path or header, so
   guests can read the top; a request that names none is a `404`. It doesn't bind a server's key to
@@ -311,3 +334,16 @@ subscore, reached_at, id)`.
 
 Unique `leaderboard_periods_unique` on `(organization_id, board, period)`;
 `leaderboard_periods_due_index` on `(announced_at, ends_at)`.
+
+`leaderboard_submission_keys`: one per owner, board and `.once(key)` key.
+
+| Column | Type | |
+| --- | --- | --- |
+| `id`, `organization_id`, `board`, `owner_type`, `owner_id` | | as above |
+| `submission_key` | string(128) | the key |
+| `period` | string(32) | the period its submission went to |
+| `created_at` | timestamp(6) | |
+
+Unique `leaderboard_submission_keys_unique` on `(organization_id, board, owner_type, owner_id,
+submission_key)`; `leaderboard_submission_keys_prune_index` on `(created_at)`. On MySQL, the
+names, keys and periods of all three tables compare byte for byte (`utf8mb4_0900_bin`).

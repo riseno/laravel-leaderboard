@@ -1,6 +1,8 @@
 use laravel::db::{self, col};
 use laravel::model::Model;
 
+use crate::integrations::organization::central;
+
 /// Whose record: the model's table and key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Owner {
@@ -20,11 +22,14 @@ impl Owner {
 
 /// The `M` whose key is `id`, as a record names its owner.
 pub(crate) async fn find<M: HasScores>(id: i64) -> laravel::Result<Option<M>> {
-    // ponytail: the default connection's table, which is the model's unless it names another.
-    db::table(M::META.table)
-        .filter(col(M::META.key.name()).eq(id))
-        .first::<M>()
-        .await
+    // ponytail: the central database's table, as owners such as users are there with a database
+    // for each organization; the model's own connection if one ever names another.
+    central(|| {
+        db::table(M::META.table)
+            .filter(col(M::META.key.name()).eq(id))
+            .first::<M>()
+    })
+    .await
 }
 
 /// The key of a model that holds scores: the `u64` that `laravel new` generates, or an `i64`. A

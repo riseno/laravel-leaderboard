@@ -84,8 +84,9 @@ impl HasScores for User {
 }
 ```
 
-Then `laravel migrate`: the package keeps two tables, `leaderboard_records` and
-`leaderboard_periods`, on SQLite, PostgreSQL, or MySQL 8.0.19 or later.
+Then `laravel migrate`: the package keeps three tables, `leaderboard_records`,
+`leaderboard_periods` and `leaderboard_submission_keys`, on SQLite, PostgreSQL, or MySQL 8.0.19 or
+later.
 
 ## Define a board
 
@@ -139,6 +140,26 @@ is `ScoreOutOfRange` and a subscore outside its own `SubscoreOutOfRange`, each a
 value and the bounds; a total that would add up past `i64` is `Invalid` (`422`, naming the limit);
 each writes nothing.
 
+**Once per key**, for an event that comes at least once, such as laravel-game-server's
+`MatchCompleted`, and **by key**, for a result that names its players by id:
+
+```rust,no_run
+# use laravel_leaderboard::prelude::*;
+# async fn example<User: HasScores<Key = u64>>(match_id: &str, player: &str) -> laravel::Result<()> {
+Leaderboard::of("xp")
+    .submit_for::<User>(player.parse()?, 30)            // the user with that key, not read
+    .once(match_id)                                     // a second delivery adds nothing
+    .await?;
+# Ok(()) }
+```
+
+`.once(key)` writes the submission once for its owner and board: another with the key gives back
+the record the first one left, with `changed: false`, even after the period reset. The same key
+for another player or board is another submission, so one match's id serves every player and
+board it scores. The key is 1 to 128 characters; `leaderboard:prune` forgets it after 30 days, or
+with its period. `submit_for::<M>(key, score)` takes the key as `only::<M>(ids)` does and doesn't
+read the model, so a key no row has gets a record all the same.
+
 ## Read a board
 
 ```rust,no_run
@@ -180,7 +201,8 @@ A period's key is its start, from the schedule, so every server writes into the 
 no coordination, and a write after the reset lands in the new period. `leaderboard:end-periods`
 runs every minute on one server and sends `PeriodEnded` with the top `winners` once a period's
 end is `LEADERBOARD_END_GRACE_SECONDS` (60) past, at least once: `event.key(&winner)` keys a prize
-so it's paid once, for example with laravel-rewards.
+so it's paid once, for example with laravel-rewards 0.2 or later, its first release on Laravel
+Rust 0.4.
 
 ```rust,no_run
 # use laravel::event::{Event, listener};
@@ -201,8 +223,10 @@ async fn pay_prizes(event: Event<PeriodEnded>) -> laravel::Result<()> {
 - A period of a board that's no longer defined, or of an organization that's gone, is marked
   announced without an event, with a warning in the log.
 - `leaderboard:prune` runs daily and deletes the periods older than a board's newest
-  `keep_periods(n)`, with their records, once they've been announced; never one that hasn't.
-- The commands print `Periods ended: 1.` and `Periods pruned: 1, with 40 records.`
+  `keep_periods(n)`, with their records and submission keys, once they've been announced; never
+  one that hasn't. It forgets the [`.once(key)`](#submit-a-score) keys 30 days old too.
+- The commands print `Periods ended: 1.`, and `Periods pruned: 1, with 40 records.` then
+  `Submission keys pruned: 12.`
 
 ## HTTP routes
 
@@ -426,6 +450,16 @@ testing::end_periods().await;                       // PeriodEnded for a period 
 # }
 ```
 
+With the `organization` feature, `.in_organization(&acme)` checks one as that organization, from a
+test with none current, its database too with a database for each:
+
+```rust,no_run
+# #[cfg(feature = "organization")]
+# async fn example(user: impl laravel_leaderboard::HasScores, acme: laravel_organization::Organization) {
+laravel_leaderboard::testing::assert_score(&user, "weekly-kills", 120).in_organization(&acme).await;
+# }
+```
+
 The assertions read the current period in the current organization, and panic saying where your
 test asked and what they found: `tests/players.rs:12:5: users 7 on "weekly-kills" in
 2026-12-14T00:00Z has the score 90, not 120`, or `in its only period` on a board that never
@@ -501,12 +535,15 @@ impl Middleware for StudioServers {
                 studio = Some(slug.to_owned());
             }
         }
-        if let Some(slug) = studio
-            && let Some(organization) = Organization::first_where(Organization::slug.eq(slug)).await?
-        {
-            organization.make_current();
+        let organization = match studio {
+            Some(slug) => Organization::first_where(Organization::slug.eq(slug)).await?,
+            None => None,
+        };
+        match organization {
+            // The rest of the request as the studio, on its database with a database for each.
+            Some(organization) => organization.execute(|| async { Ok(next.run(request).await) }).await,
+            None => Ok(next.run(request).await),
         }
-        Ok(next.run(request).await)
     }
 }
 
@@ -521,6 +558,42 @@ impl Middleware for StudioServers {
   server sends the header, subdomain or host that `guests()` reads, so a key holder could pick any
   organization. Keep the middleware above that makes an organization current from the key.
 - The player's rate limit is per board and player across organizations, and the server's per key.
+
+**A database for each organization**: with laravel-organization's `DatabasePerOrganization`, give
+each organization's database the package's tables beside yours:
+
+```rust,no_run
+# #[cfg(feature = "organization")] fn main() {
+# use laravel::auth::{Authenticatable, RememberToken};
+# use laravel::hash::PasswordHash;
+# use laravel::model::model;
+# #[model]
+# #[derive(Authenticatable)]
+# pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: PasswordHash, #[serde(skip)] pub remember_token: Option<RememberToken> }
+# impl laravel_organization::HasOrganizations for User {}
+# laravel::db::migrations!(fn studio_migrations = "database/migrations");
+use laravel_organization::{DatabasePerOrganization, OrganizationServiceProvider};
+
+let organizations = OrganizationServiceProvider::<User>::new().isolation(
+    DatabasePerOrganization::new()
+        .migrations(laravel_leaderboard::migrations())
+        .migrations(studio_migrations()),                  // and yours
+);
+# }
+# #[cfg(not(feature = "organization"))] fn main() {}
+```
+
+- Each organization's records, periods and submission keys are in its database; the owners, such
+  as your users, are read from the central one, for the routes' names, `Standing::owners`,
+  `Standing::to_json`, `record.owner::<M>()` and the servers' `player`.
+- The central database gets the tables too, where they list every organization's periods: a
+  submission writes its period's row in both. `leaderboard:end-periods` reads the list and opens
+  only the databases of organizations with a period due, ending them there as each organization,
+  and the list waits out a listener's backoff as the period does. `leaderboard:prune` goes
+  through each listed organization's database.
+- `make_current()` keeps the central database, so a middleware that picks an organization, such
+  as the servers' one above, runs the rest of the request in `organization.execute(..)`, as that
+  example does.
 
 ## Many servers at once
 

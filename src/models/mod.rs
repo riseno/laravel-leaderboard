@@ -8,7 +8,7 @@ pub(crate) mod ranking;
 pub(crate) mod reads;
 mod record;
 mod seasons;
-mod submit;
+pub(crate) mod submit;
 
 pub use board::{Board, Sort, WriteMode};
 pub use leaderboard::Leaderboard;

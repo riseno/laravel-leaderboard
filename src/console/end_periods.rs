@@ -3,10 +3,10 @@
 
 use laravel::console::{Console, clap};
 use laravel::container::Registrar;
-use laravel::db::Condition;
+use laravel::db::{Builder, Condition};
 use laravel::time::{SignedDuration, Timestamp};
 
-use crate::integrations::organization::upserting;
+use crate::integrations::organization::{as_organization, central, own_databases, upserting};
 use crate::models::ranking;
 use crate::{
     Leaderboard, LeaderboardConfig, LeaderboardError, LeaderboardPeriod, PeriodEnded, Standing,
@@ -55,21 +55,110 @@ pub(crate) fn register(app: &mut Registrar) {
 /// announced: how many it ended. A period a listener fails keeps the error and waits out a backoff,
 /// and the run fails once the others are sent, so the scheduler reports it.
 pub(crate) async fn end(grace: SignedDuration) -> laravel::Result<usize> {
+    if own_databases() {
+        return end_in_their_databases(grace).await;
+    }
+    end_here(grace).await
+}
+
+/// The periods whose end is `grace` past and that no server holds, oldest first, 100 at most.
+fn due(now: Timestamp, grace: SignedDuration) -> Builder<LeaderboardPeriod> {
+    LeaderboardPeriod::query()
+        .filter(
+            LeaderboardPeriod::announced_at.is_null()
+                & LeaderboardPeriod::ends_at.le(now - grace)
+                & free(now),
+        )
+        .order_by(LeaderboardPeriod::ends_at.asc())
+        .order_by(LeaderboardPeriod::id.asc())
+        .limit(BATCH)
+}
+
+/// With a database for each organization: the central database lists every organization's
+/// periods, so the run reaches only the databases of organizations with a period due, and ends
+/// them there, as [`end_here`]. Then each listed period takes its own row's lease and
+/// announcement, so the list waits out a backoff as the period does, and leaves it once it's
+/// announced, or once its organization or its row is gone. The list has no organization `0`.
+async fn end_in_their_databases(grace: SignedDuration) -> laravel::Result<usize> {
+    let now = laravel::now().timestamp();
+    let listed = central(|| {
+        upserting(
+            due(now, grace)
+                .filter(LeaderboardPeriod::organization_id.ne(0))
+                .get(),
+        )
+    })
+    .await?;
+    let mut organizations: Vec<i64> = listed.iter().map(|period| period.organization_id).collect();
+    organizations.sort_unstable();
+    organizations.dedup();
+    let (mut ended, mut failed) = (0, Vec::new());
+    for organization in organizations {
+        let listed: Vec<&LeaderboardPeriod> = listed
+            .iter()
+            .filter(|period| period.organization_id == organization)
+            .collect();
+        let keys: Vec<&str> = listed.iter().map(|period| period.period.as_str()).collect();
+        let ran = as_organization(organization, async {
+            let ran = end_here(grace).await;
+            let rows = upserting(
+                LeaderboardPeriod::query()
+                    .filter(LeaderboardPeriod::period.is_in(keys))
+                    .get(),
+            )
+            .await?;
+            Ok((ran, rows))
+        })
+        .await;
+        let rows = match ran {
+            Ok(Some((ran, rows))) => {
+                match ran {
+                    Ok(count) => ended += count,
+                    Err(error) => failed.push(error.to_string()),
+                }
+                rows
+            }
+            Ok(None) => {
+                tracing::warn!(
+                    organization,
+                    "leaderboard:end-periods took an organization's periods off the list without PeriodEnded: the organization is gone"
+                );
+                Vec::new()
+            }
+            Err(error) => {
+                failed.push(format!("organization {organization}'s database: {error}"));
+                continue;
+            }
+        };
+        for period in listed {
+            let row = rows
+                .iter()
+                .find(|row| row.board == period.board && row.period == period.period);
+            central(|| {
+                upserting(
+                    LeaderboardPeriod::query()
+                        .filter(LeaderboardPeriod::id.eq(period.id))
+                        .update()
+                        .announced_at(row.map_or(Some(now), |row| row.announced_at))
+                        .locked_until(row.and_then(|row| row.locked_until)),
+                )
+            })
+            .await?;
+        }
+    }
+    if failed.is_empty() {
+        Ok(ended)
+    } else {
+        Err(laravel::Error::msg(failed.join("; and ")))
+    }
+}
+
+/// [`end`] on the default connection: every organization's periods with a database for all, or
+/// the current one's in its own.
+async fn end_here(grace: SignedDuration) -> laravel::Result<usize> {
     let now = laravel::now().timestamp();
     // Across organizations: the task has none current.
-    let due = upserting(
-        LeaderboardPeriod::query()
-            .filter(
-                LeaderboardPeriod::announced_at.is_null()
-                    & LeaderboardPeriod::ends_at.le(now - grace)
-                    & free(now),
-            )
-            .order_by(LeaderboardPeriod::ends_at.asc())
-            .order_by(LeaderboardPeriod::id.asc())
-            .limit(BATCH)
-            .get(),
-    )
-    .await?;
+    let due = upserting(due(now, grace).get()).await?;
     let (mut ended, mut failed) = (0, Vec::new());
     for mut period in due {
         if !claim(&mut period, now).await? {
@@ -165,7 +254,7 @@ fn backoff(attempts: i32) -> SignedDuration {
 /// error comes back here. A period of a board that's no longer defined, or of an organization
 /// that's gone, has no one to send it to.
 async fn send(period: &LeaderboardPeriod) -> laravel::Result<()> {
-    as_organization(period.organization_id, async {
+    let sent = as_organization(period.organization_id, async {
         let board = Leaderboard::of(&period.board).period(&period.period);
         let resolved = match board.resolve().await {
             Err(error) if error.is_unknown_board() => {
@@ -192,40 +281,14 @@ async fn send(period: &LeaderboardPeriod) -> laravel::Result<()> {
         })
         .await
     })
-    .await
-}
-
-/// Runs `work` as the organization `id`, so `resolve` and the listeners see it, through
-/// laravel-organization's `Organization::execute`. `0` is no organization.
-#[cfg(feature = "organization")]
-async fn as_organization(
-    id: i64,
-    work: impl Future<Output = laravel::Result<()>> + Send,
-) -> laravel::Result<()> {
-    use laravel_organization::Organization;
-
-    if id == 0 {
-        return work.await;
+    .await?;
+    if sent.is_none() {
+        tracing::warn!(
+            organization = period.organization_id,
+            "leaderboard:end-periods marked a period announced without PeriodEnded: its organization is gone"
+        );
     }
-    match Organization::find(id).await? {
-        Some(organization) => organization.execute(|| work).await,
-        None => {
-            tracing::warn!(
-                organization = id,
-                "leaderboard:end-periods marked a period announced without PeriodEnded: its organization is gone"
-            );
-            Ok(())
-        }
-    }
-}
-
-/// Runs `work`: without the `organization` feature, every period is organization `0`'s.
-#[cfg(not(feature = "organization"))]
-async fn as_organization(
-    _: i64,
-    work: impl Future<Output = laravel::Result<()>> + Send,
-) -> laravel::Result<()> {
-    work.await
+    Ok(())
 }
 
 #[cfg(test)]

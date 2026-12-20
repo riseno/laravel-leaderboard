@@ -17,6 +17,8 @@ mod common;
 
 pub use error::{Error, LeaderboardError};
 pub use events::PeriodEnded;
+#[cfg(feature = "organization")]
+pub use integrations::organization::migrations;
 pub use models::*;
 pub use service_provider::{LeaderboardConfig, LeaderboardServiceProvider};
 

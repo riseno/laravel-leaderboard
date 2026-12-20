@@ -1,15 +1,15 @@
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 
-use laravel::db::{self, Raw, Values, values};
+use laravel::db::{self, Raw, Values, col, values};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::integrations::organization::upserting;
+use crate::integrations::organization::{central, own_databases, upserting};
 use crate::models::leaderboard::Which;
 use crate::models::owner::Owner;
 use crate::models::period::{self, Written};
-use crate::{Error, HasScores, Leaderboard, Record, Sort, WriteMode};
+use crate::{Error, HasScores, Leaderboard, OwnerKey, Record, Sort, WriteMode};
 
 /// How many times a write is tried when the database refuses it for a deadlock, as MySQL may when
 /// servers insert one owner's first record at once.
@@ -26,6 +26,12 @@ const OWNER_KEY: [&str; 5] = [
     "owner_type",
     "owner_id",
 ];
+
+/// The keys of the submissions written [`once`](PendingSubmit::once).
+pub(crate) const KEYS: &str = "leaderboard_submission_keys";
+
+/// The longest key [`once`](PendingSubmit::once) takes: the `submission_key` column's.
+const MOST_KEY: usize = 128;
 
 /// A submission to write: give it a subscore and metadata, then `.await` it for the
 /// [`Submitted`] record.
@@ -53,6 +59,7 @@ pub struct PendingSubmit {
     score: i64,
     subscore: i64,
     metadata: Value,
+    once: Option<String>,
 }
 
 /// What a submission gives back: the record as the board keeps it, and whether this submission
@@ -95,15 +102,46 @@ impl Leaderboard {
     /// [`ScoreOutOfRange`](Error::ScoreOutOfRange) and
     /// [`SubscoreOutOfRange`](Error::SubscoreOutOfRange) outside the board's bounds, for the
     /// amount on a board that adds up; [`Invalid`](Error::Invalid) for metadata over 4 KB, a
-    /// handle of a past period, `i64::MIN` on a board that decrements, or a total that would add
-    /// up past `i64`. Nothing is written then.
+    /// handle of a past period, `i64::MIN` on a board that decrements, a total that would add up
+    /// past `i64`, or a [`once`](PendingSubmit::once) key that's empty, over 128 characters or has
+    /// a control character. Nothing is written then.
     pub fn submit<M: HasScores>(&self, owner: &M, score: i64) -> PendingSubmit {
+        self.submit_as(Owner::of(owner), score)
+    }
+
+    /// [`submit`](Self::submit) for the `M` whose key is `key`, without reading it, as
+    /// [`only`](Self::only) takes keys: for a game server's result that names its players by id.
+    /// Nothing checks the key is a row's: one no row has gets a record all the same.
+    ///
+    /// ```no_run
+    /// use laravel_leaderboard::prelude::*;
+    ///
+    /// # async fn example<User: HasScores<Key = u64>>(player: &str) -> laravel::Result<()> {
+    /// Leaderboard::of("xp").submit_for::<User>(player.parse()?, 30).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`submit`](Self::submit)'s.
+    pub fn submit_for<M: HasScores>(&self, key: M::Key, score: i64) -> PendingSubmit {
+        self.submit_as(
+            Owner {
+                kind: M::META.table,
+                id: key.to_i64(),
+            },
+            score,
+        )
+    }
+
+    fn submit_as(&self, owner: Owner, score: i64) -> PendingSubmit {
         PendingSubmit {
             board: self.clone(),
-            owner: Owner::of(owner),
+            owner,
             score,
             subscore: 0,
             metadata: json!({}),
+            once: None,
         }
     }
 }
@@ -135,6 +173,26 @@ impl PendingSubmit {
     /// ```
     pub fn metadata(mut self, metadata: Value) -> Self {
         self.metadata = metadata;
+        self
+    }
+
+    /// Write it once for `key`, such as the match it comes from, so an event that comes at least
+    /// once adds it once: another submission with the key, for the same owner on the same board,
+    /// writes nothing and gives back the record the first one left, with `changed: false`. The
+    /// same key for another owner or board is another submission. `key` is 1 to 128 characters
+    /// with no control characters; `leaderboard:prune` forgets a key after 30 days, or with its
+    /// period.
+    ///
+    /// ```no_run
+    /// # async fn example(user: impl laravel_leaderboard::HasScores) -> laravel::Result<()> {
+    /// laravel_leaderboard::Leaderboard::of("xp")
+    ///     .submit(&user, 30)
+    ///     .once("match-01k7")
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn once(mut self, key: impl Into<String>) -> Self {
+        self.once = Some(key.into());
         self
     }
 
@@ -179,6 +237,19 @@ impl PendingSubmit {
             )
             .into());
         }
+        if let Some(key) = &self.once
+            && (key.is_empty() || key.chars().count() > MOST_KEY || key.contains(char::is_control))
+        {
+            // Not the key itself: it may hold a control character.
+            return Err(Error::invalid(
+                "That submission's key can't be used.",
+                format!(
+                    ".once(..) got a key of {} characters: give 1 to 128 with no control characters, such as the match's id",
+                    key.chars().count()
+                ),
+            )
+            .into());
+        }
         // A board that takes off stores the amount negated, so its upsert adds as an increment's.
         let (score, subscore) = match board.write_mode {
             WriteMode::Decrement => match (self.score.checked_neg(), self.subscore.checked_neg()) {
@@ -216,10 +287,62 @@ impl PendingSubmit {
             WriteMode::Increment | WriteMode::Decrement
         );
         let written = laravel::resolve::<Written>().await?;
-        let owner = &self.owner;
-        let (record, committed) = db::transaction_with_attempts(
+        // With a database for each organization, the central database lists every organization's
+        // periods too, for the scheduled commands: written first, so a period with a record is
+        // never off the list.
+        if own_databases() && !written.has(organization, name, &span.key) {
+            central(|| period::write(organization, name, &span)).await?;
+        }
+        let (owner, once) = (&self.owner, self.once.as_deref());
+        let record_in = async |period: &str| {
+            Record::query()
+                .filter(
+                    Record::organization_id.eq(organization)
+                        & Record::board.eq(name)
+                        & Record::period.eq(period)
+                        & Record::owner_type.eq(owner.kind)
+                        & Record::owner_id.eq(owner.id),
+                )
+                .first()
+                .await
+        };
+        let (record, committed, repeated) = db::transaction_with_attempts(
             ATTEMPTS,
             async |transaction: &mut db::Transaction<'_>| {
+                if let Some(key) = once
+                    && db::table(KEYS)
+                        .insert_or_ignore(values! {
+                            organization_id: organization,
+                            board: name,
+                            owner_type: owner.kind,
+                            owner_id: owner.id,
+                            submission_key: key,
+                            period: span.key.as_str(),
+                            created_at: now,
+                        })
+                        .await?
+                        == 0
+                {
+                    // The key's first submission wrote the record in its period, maybe one before
+                    // this.
+                    let period: Option<String> = db::table(KEYS)
+                        .filter(
+                            col("organization_id").eq(organization)
+                                & col("board").eq(name)
+                                & col("owner_type").eq(owner.kind)
+                                & col("owner_id").eq(owner.id)
+                                & col("submission_key").eq(key),
+                        )
+                        .value("period")
+                        .await?;
+                    let record = record_in(&period.unwrap_or_default()).await?;
+                    let record = record.ok_or_else(|| {
+                        laravel::Error::msg(format!(
+                            "{name:?}: the record that .once(..) wrote for this key is gone, deleted since: submit without the key to write it again"
+                        ))
+                    })?;
+                    return Ok((record, false, true));
+                }
                 if !written.has(organization, name, &span.key) {
                     period::write(organization, name, &span).await?;
                 }
@@ -231,29 +354,25 @@ impl PendingSubmit {
                 .await?;
                 // Inside the upsert's transaction, which holds the row's lock until it commits,
                 // so this is the record as this write left it.
-                let record = Record::query()
-                    .filter(
-                        Record::organization_id.eq(organization)
-                            & Record::board.eq(name)
-                            & Record::period.eq(span.key.as_str())
-                            & Record::owner_type.eq(owner.kind)
-                            & Record::owner_id.eq(owner.id),
-                    )
-                    .first()
-                    .await?
-                    .ok_or_else(|| {
-                        laravel::Error::msg("the record wasn't there after its upsert")
-                    })?;
+                let record = record_in(&span.key).await?.ok_or_else(|| {
+                    laravel::Error::msg("the record wasn't there after its upsert")
+                })?;
                 // A total that adds up past i64 leaves the record as it was, its time too: refuse
                 // it, and roll back.
                 if adds_up && record.reached_at != now {
                     return Err(past_i64(name, &record, score, subscore).into());
                 }
                 // Committed when this call returns only if it's the outermost transaction.
-                Ok((record, transaction.level() == 1))
+                Ok((record, transaction.level() == 1, false))
             },
         )
         .await?;
+        if repeated {
+            return Ok(Submitted {
+                record,
+                changed: false,
+            });
+        }
         if committed {
             written.add(organization, name, &span.key);
         }

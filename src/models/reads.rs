@@ -8,7 +8,7 @@ use std::pin::Pin;
 use laravel::db::{self, col};
 use serde_json::{Value, json};
 
-use crate::integrations::organization::{Member, in_current_organization};
+use crate::integrations::organization::{Member, central, in_current_organization};
 use crate::models::leaderboard::Resolved;
 use crate::models::owner::Owner;
 use crate::models::ranking::{self, ordered};
@@ -224,7 +224,8 @@ impl IntoFuture for PendingTop {
 }
 
 impl Standing {
-    /// The `M`s that own `standings`, in one query, by `owner_id`: a standing of another kind of
+    /// The `M`s that own `standings`, in one query, by `owner_id`, from the central database
+    /// with laravel-organization's `DatabasePerOrganization`: a standing of another kind of
     /// owner, or of a deleted model, has none. On a board of several kinds of owner, check the
     /// standing's `owner_type` too, as another kind's `owner_id` can be the same number.
     ///
@@ -252,11 +253,13 @@ impl Standing {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        // ponytail: the default connection's table, as `owner::find` reads it.
-        let owners: Vec<M> = db::table(M::META.table)
-            .filter(col(M::META.key.name()).is_in(ids))
-            .get()
-            .await?;
+        // ponytail: the central database's table, as `owner::find` reads it.
+        let owners: Vec<M> = central(|| {
+            db::table(M::META.table)
+                .filter(col(M::META.key.name()).is_in(ids))
+                .get()
+        })
+        .await?;
         Ok(owners
             .into_iter()
             .map(|owner| (M::META.key.get(&owner).to_i64(), owner))

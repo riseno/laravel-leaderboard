@@ -57,7 +57,8 @@ pub struct Record {
 
 impl Record {
     /// The model that owns it, when it's an `M`: `None` for another model's record, or one whose
-    /// model was deleted.
+    /// model was deleted. It's read from the central database with laravel-organization's
+    /// `DatabasePerOrganization`.
     ///
     /// ```no_run
     /// # async fn example<User: laravel_leaderboard::HasScores>(record: laravel_leaderboard::Record) -> laravel::Result<()> {

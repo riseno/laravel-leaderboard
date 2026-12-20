@@ -48,6 +48,84 @@ pub(crate) async fn in_current_organization<M>(_: &M) -> laravel::Result<bool> {
     Ok(true)
 }
 
+/// Whether each organization has a database of its own, laravel-organization's
+/// `DatabasePerOrganization`: its provider sets it from its isolation.
+#[cfg(feature = "organization")]
+pub(crate) fn own_databases() -> bool {
+    laravel::config()
+        .get::<laravel_organization::OrganizationConfig>()
+        .is_some_and(|config| config.own_databases)
+}
+
+/// `false`: without the `organization` feature there's one database.
+#[cfg(not(feature = "organization"))]
+pub(crate) const fn own_databases() -> bool {
+    false
+}
+
+/// Runs `work` on the central database, where the owners' tables are whatever
+/// laravel-organization's isolation: `work` builds its queries there, as a query takes its
+/// connection when it's built.
+#[cfg(feature = "organization")]
+pub(crate) async fn central<F: IntoFuture>(work: impl FnOnce() -> F) -> F::Output {
+    laravel_organization::central(work).await
+}
+
+/// Runs `work`: without the `organization` feature there's one database.
+#[cfg(not(feature = "organization"))]
+pub(crate) async fn central<F: IntoFuture>(work: impl FnOnce() -> F) -> F::Output {
+    work().await
+}
+
+/// Runs `work` as the organization `id`, through laravel-organization's `Organization::execute`,
+/// so `resolve`, the listeners and with a database for each organization the queries see it:
+/// `None` when the organization is gone. `0` is no organization.
+#[cfg(feature = "organization")]
+pub(crate) async fn as_organization<T>(
+    id: i64,
+    work: impl Future<Output = laravel::Result<T>> + Send,
+) -> laravel::Result<Option<T>> {
+    use laravel_organization::Organization;
+
+    if id == 0 {
+        return work.await.map(Some);
+    }
+    match central(|| Organization::find(id)).await? {
+        Some(organization) => organization.execute(|| work).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Runs `work`: without the `organization` feature, everything is organization `0`'s.
+#[cfg(not(feature = "organization"))]
+pub(crate) async fn as_organization<T>(
+    _: i64,
+    work: impl Future<Output = laravel::Result<T>> + Send,
+) -> laravel::Result<Option<T>> {
+    work.await.map(Some)
+}
+
+/// The package's tables, for each organization's database with laravel-organization's
+/// `DatabasePerOrganization`, beside your own organizations' migrations:
+///
+/// ```no_run
+/// # use laravel::model::model;
+/// # #[model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+/// # impl laravel_organization::HasOrganizations for User {}
+/// use laravel_organization::{DatabasePerOrganization, OrganizationServiceProvider};
+///
+/// let provider = OrganizationServiceProvider::<User>::new()
+///     .isolation(DatabasePerOrganization::new().migrations(laravel_leaderboard::migrations()));
+/// ```
+///
+/// The provider migrates the central database with them too, where they hold the list of every
+/// organization's periods, which `leaderboard:end-periods` and `leaderboard:prune` go through.
+#[cfg(feature = "organization")]
+#[must_use]
+pub fn migrations() -> laravel::db::Migrations {
+    crate::service_provider::migrations()
+}
+
 /// Runs `write`, an upsert or `insert_or_ignore` that names its organization itself, past
 /// laravel-organization's guard, which refuses every upsert as one that could change another
 /// organization's rows. The unique keys start with `organization_id`, so these can't.
