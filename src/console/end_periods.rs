@@ -55,10 +55,11 @@ pub(crate) fn register(app: &mut Registrar) {
 /// announced: how many it ended. A period a listener fails keeps the error and waits out a backoff,
 /// and the run fails once the others are sent, so the scheduler reports it.
 pub(crate) async fn end(grace: SignedDuration) -> laravel::Result<usize> {
+    // Boxed: each organization's run nests in its own, which debug builds hold on the stack.
     if own_databases() {
-        return end_in_their_databases(grace).await;
+        return Box::pin(end_in_their_databases(grace)).await;
     }
-    end_here(grace).await
+    Box::pin(end_here(grace)).await
 }
 
 /// The periods whose end is `grace` past and that no server holds, oldest first, 100 at most.
@@ -100,7 +101,7 @@ async fn end_in_their_databases(grace: SignedDuration) -> laravel::Result<usize>
             .collect();
         let keys: Vec<&str> = listed.iter().map(|period| period.period.as_str()).collect();
         let ran = as_organization(organization, async {
-            let ran = end_here(grace).await;
+            let ran = Box::pin(end_here(grace)).await;
             let rows = upserting(
                 LeaderboardPeriod::query()
                     .filter(LeaderboardPeriod::period.is_in(keys))
@@ -254,7 +255,7 @@ fn backoff(attempts: i32) -> SignedDuration {
 /// error comes back here. A period of a board that's no longer defined, or of an organization
 /// that's gone, has no one to send it to.
 async fn send(period: &LeaderboardPeriod) -> laravel::Result<()> {
-    let sent = as_organization(period.organization_id, async {
+    let sent = as_organization(period.organization_id, Box::pin(async {
         let board = Leaderboard::of(&period.board).period(&period.period);
         let resolved = match board.resolve().await {
             Err(error) if error.is_unknown_board() => {
@@ -280,7 +281,7 @@ async fn send(period: &LeaderboardPeriod) -> laravel::Result<()> {
             organization_id: period.organization_id,
         })
         .await
-    })
+    }))
     .await?;
     if sent.is_none() {
         tracing::warn!(

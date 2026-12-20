@@ -63,7 +63,7 @@ pub(crate) fn register(app: &mut Registrar) {
 /// leaves the list.
 async fn prune() -> laravel::Result<Pruned> {
     if !own_databases() {
-        return prune_here().await;
+        return Box::pin(prune_here()).await;
     }
     let organizations: Vec<i64> = central(|| {
         upserting(
@@ -76,7 +76,7 @@ async fn prune() -> laravel::Result<Pruned> {
     .await?;
     let mut pruned = Pruned::default();
     for organization in organizations {
-        match as_organization(organization, prune_here()).await? {
+        match as_organization(organization, Box::pin(prune_here())).await? {
             Some(here) => {
                 pruned.periods += here.periods;
                 pruned.records += here.records;
