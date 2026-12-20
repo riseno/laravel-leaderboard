@@ -92,10 +92,11 @@ impl Leaderboard {
     /// # Errors
     ///
     /// [`UnknownBoard`](Error::UnknownBoard) for a board no provider defined;
-    /// [`ScoreOutOfRange`](Error::ScoreOutOfRange) outside the board's bounds, for the amount on a
-    /// board that adds up; [`Invalid`](Error::Invalid) for a subscore outside the board's subscore
-    /// bounds, metadata over 4 KB, a handle of a past period, `i64::MIN` on a board that
-    /// decrements, or a total that would add up past `i64`. Nothing is written then.
+    /// [`ScoreOutOfRange`](Error::ScoreOutOfRange) and
+    /// [`SubscoreOutOfRange`](Error::SubscoreOutOfRange) outside the board's bounds, for the
+    /// amount on a board that adds up; [`Invalid`](Error::Invalid) for metadata over 4 KB, a
+    /// handle of a past period, `i64::MIN` on a board that decrements, or a total that would add
+    /// up past `i64`. Nothing is written then.
     pub fn submit<M: HasScores>(&self, owner: &M, score: i64) -> PendingSubmit {
         PendingSubmit {
             board: self.clone(),
@@ -163,15 +164,11 @@ impl PendingSubmit {
         if board.subscore_min.is_some_and(|min| self.subscore < min)
             || board.subscore_max.is_some_and(|max| self.subscore > max)
         {
-            return Err(Error::invalid(
-                "That subscore isn't allowed on this leaderboard.",
-                format!(
-                    "the subscore {} is outside the board's subscore bounds ({}..={}): submit a subscore the board allows, or change its .subscore_min(..) and .subscore_max(..)",
-                    self.subscore,
-                    board.subscore_min.map_or(String::new(), |min| min.to_string()),
-                    board.subscore_max.map_or(String::new(), |max| max.to_string())
-                ),
-            )
+            return Err(Error::SubscoreOutOfRange {
+                subscore: self.subscore,
+                min: board.subscore_min,
+                max: board.subscore_max,
+            }
             .into());
         }
         let size = serde_json::to_string(&self.metadata).map_or(usize::MAX, |json| json.len());

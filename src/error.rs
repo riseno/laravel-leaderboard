@@ -50,6 +50,20 @@ pub enum Error {
         max: Option<i64>,
     },
 
+    /// A submission's subscore is outside the board's subscore bounds: below `min` or above
+    /// `max`, either of which may be unset.
+    #[error(
+        "The subscore {subscore} is outside the board's subscore bounds ({}..={}): submit a subscore the board allows, or change its .subscore_min(..) and .subscore_max(..)",
+        min.map_or(String::new(), |min| min.to_string()),
+        max.map_or(String::new(), |max| max.to_string())
+    )]
+    #[status(422)]
+    SubscoreOutOfRange {
+        subscore: i64,
+        min: Option<i64>,
+        max: Option<i64>,
+    },
+
     /// A player tried to write a board that only the app's code and game servers write.
     #[error(
         "The board {board:?} is authoritative, so players can't submit to it: submit from the app's code, or from a game server through POST {{path}}/{board}/scores"
@@ -133,6 +147,9 @@ impl Error {
             Self::UnknownBoard { .. } => "We can't find that leaderboard.".to_owned(),
             Self::ScoreOutOfRange { .. } => {
                 "That score isn't allowed on this leaderboard.".to_owned()
+            }
+            Self::SubscoreOutOfRange { .. } => {
+                "That subscore isn't allowed on this leaderboard.".to_owned()
             }
             Self::AuthoritativeBoard { .. } => {
                 "Scores on this leaderboard come from the game's servers.".to_owned()
@@ -238,6 +255,7 @@ macro_rules! checks {
 checks! {
     is_unknown_board => UnknownBoard,
     is_score_out_of_range => ScoreOutOfRange,
+    is_subscore_out_of_range => SubscoreOutOfRange,
     is_authoritative_board => AuthoritativeBoard,
     is_not_ranked => NotRanked,
     is_unknown_server_key => UnknownServerKey,
@@ -269,6 +287,21 @@ mod tests {
         assert_eq!(
             out.to_string(),
             "The score 1000001 is outside the board's bounds (0..=1000000): submit a score the board allows, or change its .min(..) and .max(..)"
+        );
+        assert_eq!(
+            Error::SubscoreOutOfRange {
+                subscore: 1_000,
+                min: Some(0),
+                max: Some(999),
+            }
+            .body(),
+            json!({
+                "message": "That subscore isn't allowed on this leaderboard.",
+                "error": "subscore_out_of_range",
+                "subscore": 1_000,
+                "min": 0,
+                "max": 999,
+            })
         );
         let below = Error::ScoreOutOfRange {
             score: -1,

@@ -54,11 +54,20 @@ Every type, method, error, setting and table is in the [reference](docs/api.md).
 
 ## Install
 
+It needs Laravel Rust 0.3. `laravel new` makes an app on the newest Laravel Rust, 0.4 since
+2026-12-16, so pin the app's `laravel-rust` line to 0.3.0, keeping the features it lists; a new
+0.4 app builds on 0.3.0 as it is:
+
 ```toml
 [dependencies]
+laravel-rust = { version = "=0.3.0", features = ["database-postgres", "redis", "sqs"] }
 laravel-leaderboard = "0.1"
 # boards per laravel-organization organization: features = ["organization"]
 ```
+
+Without the pin Cargo builds both, and the build fails inside `laravel-rust-database-0.3.0` with
+`non-exhaustive patterns: type &mut DriverConn is non-empty`: the package's 0.3.0 gets no
+database driver, as the app turned one on for 0.4 only.
 
 ```rust,no_run
 # use laravel::Application;
@@ -82,8 +91,7 @@ impl HasScores for User {
 ```
 
 Then `laravel migrate`: the package keeps two tables, `leaderboard_records` and
-`leaderboard_periods`. It needs Laravel Rust 0.3 with a database: SQLite, PostgreSQL, or MySQL
-8.0.19 or later.
+`leaderboard_periods`, on SQLite, PostgreSQL, or MySQL 8.0.19 or later.
 
 ## Define a board
 
@@ -133,8 +141,9 @@ A submission goes to the board's current period. On a board that keeps the best,
 scores goes to the better subscore, then to whoever reached it first. On one that adds up, the
 score and the subscore add the submission's. `changed` says whether the write changed the record;
 a submission that isn't a best changes nothing, `updated_at` included. A score outside the bounds
-is `ScoreOutOfRange`; a subscore outside its bounds, and a total that would add up past `i64`,
-are `Invalid` (`422`, naming the limit); each writes nothing.
+is `ScoreOutOfRange` and a subscore outside its own `SubscoreOutOfRange`, each a `422` with the
+value and the bounds; a total that would add up past `i64` is `Invalid` (`422`, naming the limit);
+each writes nothing.
 
 ## Read a board
 
@@ -153,7 +162,9 @@ let players = board.count().await?;
 ```
 
 No two records share a rank: the order is the score, the subscore, who reached it first, then
-the oldest record, so `top`, `rank_of` and `around` agree on every rank. A rank is an indexed
+the oldest record, so `top`, `rank_of` and `around` agree on every rank. For a route of your own,
+such as the friends-only board, `Standing::to_json::<User>(&friends).await?` shows standings as
+the [routes](#http-routes) do. A rank is an indexed
 count of the better records. `around` reads its window in one statement, so it holds the player
 even while other servers write; if their writes move the player more than 10 places between its
 count and its read five times running, it fails with an error that says to read again.
@@ -209,12 +220,18 @@ async fn pay_prizes(event: Event<PeriodEnded>) -> laravel::Result<()> {
 # #[model]
 # #[derive(Authenticatable)]
 # pub struct User { pub id: u64, pub email: String, #[serde(skip)] pub password: PasswordHash, #[serde(skip)] pub remember_token: Option<RememberToken> }
+# #[cfg(feature = "organization")]
+# impl laravel_organization::HasOrganizations for User {}
 # impl HasScores for User {}
 // User is the app's, which signs in: the routes' player is the signed-in User
 let provider = LeaderboardServiceProvider::new()
     .board(Leaderboard::define("weekly-kills"))
     .routes::<User>();
 ```
+
+A refusal is JSON when the request asks for JSON (`Accept: application/json`), as in any Laravel
+app, and Laravel's error page otherwise; the [token routes](#game-clients-with-tokens) always
+answer JSON.
 
 | Route | Who | Answers |
 | --- | --- | --- |
@@ -232,16 +249,21 @@ let provider = LeaderboardServiceProvider::new()
   A browser's `POST` needs its CSRF token: send the `XSRF-TOKEN` cookie back as `X-XSRF-TOKEN`,
   as Axios does. A game client that signs in with a bearer token instead: see
   [Game clients with tokens](#game-clients-with-tokens).
+- The top is in no group, so it starts no session: a client polling it writes nothing. With the
+  `organization` feature it's in the `web` group, whose session `IdentifyOrganization` reads.
+- `.middleware(..)` puts route middleware in front of the top and the player's routes, never the
+  servers': `.routes::<User>().middleware(Throttle::per_minute(120))`. The package doesn't
+  rate-limit the top, so throttle it there, or in front of the app, if clients poll it.
 - The top is public, and every standing shows its owner's key (`owner_id`), `name` and
   `metadata`: keep anything private out of the metadata, and out of `leaderboard_name()`.
 - The player's `POST` is refused in this order: `401` for a guest, `404 unknown_board`,
   `403 authoritative_board`, with the `organization` feature a `500` when no organization is
   current ([Organizations](#organizations)), `429` past `LEADERBOARD_PLAYER_SUBMITS_PER_MINUTE`
   (10) for that player on that board, `422` for a body of the wrong type, then the submission's
-  own refusals (`422 score_out_of_range`, a subscore out of bounds, too much metadata).
+  own refusals (`422 score_out_of_range`, `422 subscore_out_of_range`, too much metadata).
 
 The servers' route is in no group: no session, no CSRF. A game server sends its key as a bearer
-token and asks for JSON, or its refusals come as error pages:
+token and asks for JSON:
 
 ```sh
 curl https://example.com/leaderboards/speedrun/scores \
@@ -256,21 +278,17 @@ curl https://example.com/leaderboards/speedrun/scores \
   set), with the `organization` feature a `500` when no organization is current
   ([Organizations](#organizations)), `429` past `LEADERBOARD_SERVER_SUBMITS_PER_MINUTE` (600) for
   that key across boards, `422` for a body of the wrong type, `422 invalid_leaderboard_input` for
-  a `player` no row has, `404 unknown_board`, then the submission's own. A server may write an
-  authoritative board.
+  a `player` no row has, or with organizations who isn't a member of the current one,
+  `404 unknown_board`, then the submission's own. A server may write an authoritative board.
 - **The rate limits need a shared cache store** (`CACHE_STORE=database` or `redis`): the default,
   `memory`, counts on each server alone, so a player gets the limit once per server.
-- The routes are in the `web` group, so a request without a cookie starts a session, as in any
-  Laravel app: the public top isn't rate-limited by the package, so throttle it in front of the
-  app if clients poll it.
 
 ### Game clients with tokens
 
 A game client that signs in with a bearer token, not a session, needs the app's own
-`RequestGuard` (Laravel Rust 0.3 has no Sanctum), and no CSRF token, as it has no cookie for
-another site's page to ride. Put this in the `web` group in place of `PreventRequestForgery`: a
-request with a bearer token and no cookie is signed in by the token, and every other request, a
-browser's, is checked for its CSRF token as before.
+`RequestGuard` (Laravel Rust 0.3 has no Sanctum). Give it to `.tokens::<G>()`, which registers the
+top and the player's routes again in the `api` group, as Laravel's API routes are: under its `/api`
+prefix, with no session, no cookie and no CSRF token, each behind `Authenticate::via::<G>()`.
 
 ```rust,no_run
 # use laravel::auth::{Authenticatable, RememberToken};
@@ -279,9 +297,12 @@ browser's, is checked for its CSRF token as before.
 # #[model]
 # #[derive(Authenticatable)]
 # pub struct User { pub id: u64, pub email: String, #[serde(skip)] pub password: PasswordHash, #[serde(skip)] pub remember_token: Option<RememberToken> }
-use laravel::auth::{Authenticate, RequestGuard};
-use laravel::http::middleware::PreventRequestForgery;
-use laravel::http::{Middleware, Next, Request, Response};
+# #[cfg(feature = "organization")]
+# impl laravel_organization::HasOrganizations for User {}
+# impl laravel_leaderboard::HasScores for User {}
+use laravel::auth::RequestGuard;
+use laravel::http::Request;
+use laravel_leaderboard::prelude::*;
 
 /// Your guard: the player whose token this is, as your app issued and stores it.
 pub struct GameTokens;
@@ -296,14 +317,66 @@ impl RequestGuard for GameTokens {
     }
 }
 
-/// A game client, with its token and no cookie, signs in by the token and needs no CSRF token;
-/// anything else is a browser's request, checked as before.
+// src/app.rs
+# let app = laravel::Application::configure()
+.with_services(|app| {
+    app.instance(GameTokens);
+})
+.with_providers(|providers| {
+    providers.add(
+        LeaderboardServiceProvider::new()
+            .board(Leaderboard::define("weekly-kills"))
+            .routes::<User>()                   // browsers and game servers
+            .tokens::<GameTokens>(),            // game clients
+    );
+})
+# ;
+```
+
+| Route | Answers |
+| --- | --- |
+| `GET /api/leaderboards/{board}?page=1&per_page=25` | the top, as above |
+| `GET /api/leaderboards/{board}/me`, `/around-me?n=5` | the player's standing, the players around them |
+| `POST /api/leaderboards/{board}/me` `{score, subscore?, metadata?}` | `{data: {record, changed, rank}}`, the same limit as the web route's |
+
+- Each needs the token, the top's too: one that isn't a player's is a `401`, and a browser's
+  session signs no one in there. Every refusal is JSON.
+- A request writes nothing but its score: no session row, no cookie for the client to keep.
+- `.middleware(..)` runs after the guard, so `IdentifyOrganization` sees the token's player.
+- A browser game on another origin needs CORS for them: Laravel Rust's default, `api/*`, covers
+  them.
+
+**On the web routes too.** If your game clients must call the web routes, put this in the `web`
+group in place of `PreventRequestForgery`: a request with a bearer token is signed in by the token
+and needs no CSRF token, unless it has a cookie and an `Origin` header, as a browser page's
+request to another site has; every other request, a browser's, is checked for its CSRF token as
+before.
+
+```rust,no_run
+# use laravel::auth::{Authenticatable, RememberToken};
+# use laravel::hash::PasswordHash;
+# use laravel::model::model;
+# #[model]
+# #[derive(Authenticatable)]
+# pub struct User { pub id: u64, pub email: String, #[serde(skip)] pub password: PasswordHash, #[serde(skip)] pub remember_token: Option<RememberToken> }
+# pub struct GameTokens;
+# impl laravel::auth::RequestGuard for GameTokens {
+#     type User = User;
+#     async fn user(&self, _: &laravel::http::Request) -> laravel::Result<Option<User>> { Ok(None) }
+# }
+use laravel::auth::Authenticate;
+use laravel::http::middleware::PreventRequestForgery;
+use laravel::http::{Middleware, Next, Request, Response};
+
+/// A game client, with its token, signs in by the token and needs no CSRF token; a browser's
+/// request, with a cookie and an Origin, is checked as before.
 #[derive(Default)]
 pub struct GameClients(PreventRequestForgery);
 
 impl Middleware for GameClients {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        if request.bearer_token().is_some() && request.header("cookie").is_none() {
+        let browser = request.header("cookie").is_some() && request.header("origin").is_some();
+        if request.bearer_token().is_some() && !browser {
             return Authenticate::via::<GameTokens>().handle(request, next).await;
         }
         self.0.handle(request, next).await
@@ -312,9 +385,6 @@ impl Middleware for GameClients {
 
 // src/app.rs
 # let app = laravel::Application::configure()
-.with_services(|app| {
-    app.instance(GameTokens);
-})
 .with_middleware(|middleware, _| {
     middleware.web(|web| {
         web.remove::<PreventRequestForgery>().append(GameClients::default());
@@ -324,11 +394,13 @@ impl Middleware for GameClients {
 ```
 
 - A token that isn't one is a `401`, never a fallback to the session.
-- A request with a cookie is a browser's, bearer token or not: another site's page can't skip the
-  check by adding a token, as the browser sends the player's cookie with it.
-- A game client sends no cookies (most HTTP clients don't unless asked). A browser game on another
-  origin also needs CORS for the `Authorization` header.
-
+- A browser sends the page's `Origin`, with its cookies, on every request a script makes to
+  another site, so another site's page can't skip the check by adding a token. A game client sends
+  no `Origin`, so it signs in by its token even when its HTTP stack keeps the session cookie the
+  `web` group gives it. Sanctum, too, tells a browser from an API client by where the request
+  comes from.
+- Each of these requests still starts a session, as the `web` group does; the token routes start
+  none.
 
 ## When a call is refused
 
@@ -360,10 +432,17 @@ testing::end_periods().await;                       // PeriodEnded for a period 
 # }
 ```
 
-The assertions read the current period in the current organization, and panic saying what they
-found: `users 7 on "weekly-kills" in 2026-12-14T00:00Z has the score 90, not 120`. `end_periods`
-runs `leaderboard:end-periods` as if the grace had passed, and panics with a listener's error; a
-period whose listener failed still waits out its backoff, so travel past it to send it again.
+The assertions read the current period in the current organization, and panic saying where your
+test asked and what they found: `tests/players.rs:12:5: users 7 on "weekly-kills" in
+2026-12-14T00:00Z has the score 90, not 120`, or `in its only period` on a board that never
+resets. `end_periods` runs `leaderboard:end-periods` as if the grace had passed, and panics with a
+listener's error; a period whose listener failed still waits out its backoff, so travel past it to
+send it again.
+
+Test a game client with its token alone, `app.post(..).token(&token)`, never with `acting_as`:
+Laravel Rust 0.3's test client lets the user `acting_as` gives through `Authenticate::via::<G>()`
+whatever `G` says, so `.acting_as(&player).token("not-a-token")` passes where a real client's is a
+`401`.
 
 ## Organizations
 
@@ -373,20 +452,77 @@ with the app's board definitions. `PeriodEnded` goes out once per organization a
 its listeners run in that organization. laravel-organization's guard refuses an app's own read of
 the tables without the scope: read them with `Record::scoped()`.
 
-- The routes run in the request's current organization: put laravel-organization's
-  `IdentifyOrganization` in the `web` group for the player's routes. In laravel-organization 0.2
-  it needs a signed-in member, so guests are refused, the public top included.
-- **Both score routes fail closed**: with no organization current they answer `500
-  leaderboard_misconfigured`, saying what to put in front of them; neither writes a score outside
-  an organization.
+```rust,no_run
+# #[cfg(feature = "organization")]
+# fn example<User: laravel_leaderboard::HasScores + laravel::auth::Authenticatable + laravel_organization::HasOrganizations>() {
+use laravel_leaderboard::prelude::*;
+use laravel_organization::IdentifyOrganization;
+
+// User is laravel-organization's user too: impl HasOrganizations for User {}
+let provider = LeaderboardServiceProvider::new()
+    .board(Leaderboard::define("weekly-kills"))
+    .routes::<User>()
+    .middleware(IdentifyOrganization);
+# }
+```
+
+- The routes run in the request's current organization: put `IdentifyOrganization` in front of
+  them with `.middleware(..)`, so the app's other pages, a login page among them, stay a guest's.
+  In laravel-organization 0.2 it needs a signed-in member, so guests are refused the top. On the
+  [token routes](#game-clients-with-tokens) it runs after the guard, so it sees the token's player.
+- **The routes take and name only members.** The servers' route refuses a `player` who isn't a
+  member of the current organization with the same `422` as a player no row has, so a key can't
+  probe another organization's users; the reads name only the organization's members, and show
+  `name: null` for anyone else's record, such as one app code wrote.
+- **Both score routes fail closed**: with no organization current they answer a `500` and write
+  nothing; the log, and the error page with `APP_DEBUG`, say what to put in front of them.
 - **A server key writes to any organization**: `LEADERBOARD_SERVER_KEYS` are the app's, not an
   organization's, and the servers' route writes to whichever organization is current. So the
   global middleware in front of it must make it current from something the server can't choose,
-  such as the organization your app keeps for each key, never from a header the server sends,
-  or one tenant's game server could write another's boards.
+  such as the organization your app keeps for each key, never from a header the server sends, or
+  one tenant's game server could write another's boards. Compare the key as the package does,
+  each key in constant time (with `sha2` and `subtle` in your app's dependencies):
+
+```rust,no_run
+# #[cfg(feature = "organization")]
+# mod example {
+use laravel::http::{Middleware, Next, Request, Response};
+use laravel_organization::Organization;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+/// Makes a game server's studio current from its key: STUDIO_SERVER_KEYS=acme:<key>,globex:<key>,
+/// each key in LEADERBOARD_SERVER_KEYS too.
+pub struct StudioServers;
+
+impl Middleware for StudioServers {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let token = Sha256::digest(request.bearer_token().unwrap_or_default());
+        let mut studio = None;
+        for pair in std::env::var("STUDIO_SERVER_KEYS").unwrap_or_default().split(',') {
+            if let Some((slug, key)) = pair.split_once(':')
+                && bool::from(Sha256::digest(key).as_slice().ct_eq(token.as_slice()))
+            {
+                studio = Some(slug.to_owned());
+            }
+        }
+        if let Some(slug) = studio
+            && let Some(organization) = Organization::first_where(Organization::slug.eq(slug)).await?
+        {
+            organization.make_current();
+        }
+        Ok(next.run(request).await)
+    }
+}
+
+// src/app.rs: .with_middleware(|middleware, _| { middleware.append(StudioServers); })
+# }
+```
+
 - laravel-organization 0.3, being built, adds `IdentifyOrganization::guests()`, which picks the
   organization by subdomain or header without a signed-in user, for the servers' route and for
-  guests on the top. This README will show it once 0.3 is out.
+  guests on the top. This README will show it once 0.3 is out, with keys bound to an
+  organization, so a key is configured once.
 - The player's rate limit is per board and player across organizations, and the server's per key.
 
 ## Many servers at once

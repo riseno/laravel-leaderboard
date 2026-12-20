@@ -3,9 +3,9 @@
 
 mod common;
 
-use common::{Cluster, User, application, boards, cluster_with, error, user};
+use common::{Cluster, GameTokens, User, application, boards, cluster_with, error, user};
 use laravel::Application;
-use laravel::auth::{Auth, Authenticate, RequestGuard};
+use laravel::auth::{Auth, Authenticate};
 use laravel::foundation::ApplicationBuilder;
 use laravel::http::middleware::PreventRequestForgery;
 use laravel::http::{Middleware, Next, Request, Response};
@@ -14,6 +14,8 @@ use laravel::routing::Params;
 use laravel::testing::{MakesHttpRequests, TestRequest};
 use laravel_leaderboard::prelude::*;
 use serde_json::{Value, json};
+
+const SERVER_KEY: &str = "security-server-key-4f1a9c7e2b6d8a0c3e5f";
 
 /// An app with the routes, whose players sign in with the session guard.
 fn app(url: &str) -> ApplicationBuilder {
@@ -52,6 +54,17 @@ async fn organization_named(request: Request, next: Next) -> Response {
         common::organization(id, "Bow").make_current();
     }
     next.run(request).await
+}
+
+/// With organizations, the routes' player is a laravel-organization user, and the servers' route
+/// takes and the reads name only the current organization's members. The organization a test
+/// request names is a stand-in with no rows to be a member of, so every user is one here
+/// (`tests/organizations.rs` checks the real membership).
+#[cfg(feature = "organization")]
+impl laravel_organization::HasOrganizations for User {
+    async fn is_member_of<T: laravel_organization::Tenant>(&self, _: &T) -> laravel::Result<bool> {
+        Ok(true)
+    }
 }
 
 /// The player's submission to `board`, as a game client sends it, in organization 1 when there
@@ -108,7 +121,10 @@ async fn a_subscore_outside_the_boards_subscore_bounds_is_refused_so_it_cant_win
             refused.json(),
             json!({
                 "message": "That subscore isn't allowed on this leaderboard.",
-                "error": "invalid_leaderboard_input",
+                "error": "subscore_out_of_range",
+                "subscore": subscore,
+                "min": 0,
+                "max": 1_000,
             })
         );
     }
@@ -212,34 +228,17 @@ async fn a_total_that_would_add_up_past_i64_is_a_422_and_changes_nothing() {
     );
 }
 
-/// The app's own guard for game clients, which signs a player in by their bearer token. Here a
-/// token is `game-token-{id}`; an app looks up a hash of a token it issued.
-struct GameTokens;
-
-impl RequestGuard for GameTokens {
-    type User = User;
-
-    async fn user(&self, request: &Request) -> laravel::Result<Option<User>> {
-        let id = request
-            .bearer_token()
-            .and_then(|token| token.strip_prefix("game-token-"))
-            .and_then(|id| id.parse::<u64>().ok());
-        match id {
-            Some(id) => User::query().filter(User::id.eq(id)).first().await,
-            None => Ok(None),
-        }
-    }
-}
-
 /// The README's recipe, in the `web` group in place of `PreventRequestForgery`: a request with a
-/// bearer token and no cookie is a game client, signed in by its token with no CSRF token, as it
-/// has no session for another site to ride; any other request is a browser's, checked as before.
+/// bearer token is a game client, signed in by its token with no CSRF token, unless it has a
+/// cookie and an `Origin`, as a browser page's request to another site has; any other request is
+/// a browser's, checked as before.
 #[derive(Default)]
 struct GameClients(PreventRequestForgery);
 
 impl Middleware for GameClients {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        if request.bearer_token().is_some() && request.header("cookie").is_none() {
+        let browser = request.header("cookie").is_some() && request.header("origin").is_some();
+        if request.bearer_token().is_some() && !browser {
             return Authenticate::via::<GameTokens>()
                 .handle(request, next)
                 .await;
@@ -306,15 +305,29 @@ async fn a_game_client_signs_in_with_its_token_and_a_browser_still_needs_its_csr
     game(app, 99, "game-token-999999".to_owned())
         .await
         .assert_status(401);
+    // A game client that keeps the cookies it's given, as many HTTP stacks do, still signs in by
+    // its token: it sends no Origin, which a browser sends with a page's request to another site.
+    let kept = game(app, 11, token(&bo)).with_cookies_from(&played).await;
+    kept.assert_ok();
+    assert_eq!(kept.json()["data"]["record"]["score"], json!(11));
+    app.get("/leaderboards/kills/me")
+        .header("accept", "application/json")
+        .header("x-organization-id", "1")
+        .token(token(&bo))
+        .with_cookies_from(&kept)
+        .await
+        .assert_ok()
+        .assert_json(json!({ "data": { "owner_id": bo.id, "score": 11 } }));
 
     // A browser, signed in with the session guard: another site's page can't submit for it, even
-    // with a bearer token beside its cookie.
+    // with a bearer token beside its cookie, as the browser sends the page's Origin.
     let browser = app.get(format!("/sign-in/{}", ada.id)).await;
     browser.assert_ok();
     let from = |site: &str| {
         mine(app, "kills", json!({ "score": 20 }))
             .with_cookies_from(&browser)
             .header("sec-fetch-site", site)
+            .header("origin", "https://elsewhere.example")
     };
     for forged in [from("cross-site"), from("cross-site").token(token(&bo))] {
         forged
@@ -326,18 +339,147 @@ async fn a_game_client_signs_in_with_its_token_and_a_browser_still_needs_its_csr
 
     assert_eq!(
         scores_on(&cluster, "kills").await,
-        [(ada.id.cast_signed(), 20), (bo.id.cast_signed(), 10)]
+        [(ada.id.cast_signed(), 20), (bo.id.cast_signed(), 11)]
+    );
+}
+
+/// Marks every response it's in front of, to show which routes the app's middleware is on.
+#[laravel::http::middleware]
+async fn marked(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .insert("x-marked", laravel::http::HeaderValue::from_static("yes"));
+    response
+}
+
+#[tokio::test]
+async fn game_clients_with_tokens_use_the_api_routes_with_no_session_and_no_csrf_token() {
+    let token = |user: &User| format!("game-token-{}", user.id);
+    let cluster = cluster_with(1, |url, _| {
+        let app = application(url)
+            .with_env("LEADERBOARD_SERVER_KEYS", SERVER_KEY)
+            .with_auth(|auth, _| {
+                auth.session::<model::Users<User>>();
+            })
+            .with_services(|app| {
+                app.instance(GameTokens);
+            })
+            .with_providers(|providers| {
+                providers.add(
+                    boards()
+                        .routes::<User>()
+                        .tokens::<GameTokens>()
+                        .middleware(marked),
+                );
+            })
+            .with_routing(|routing, _| {
+                routing.web(|route| {
+                    route.get("/sign-in/{id}", sign_in);
+                });
+            });
+        #[cfg(feature = "organization")]
+        let app = app.with_middleware(|middleware, _| {
+            middleware.append(organization_named);
+        });
+        app
+    })
+    .await;
+    let (ada, bo) = cluster
+        .on(0, async || (user("Ada").await, user("Bo").await))
+        .await;
+    let app = cluster.app();
+    // A game client asks for nothing in particular, sends no Sec-Fetch-Site, keeps no cookie.
+    let api = |method: &str, uri: &str| {
+        let request = match method {
+            "POST" => app.post(format!("/api/leaderboards/{uri}")),
+            _ => app.get(format!("/api/leaderboards/{uri}")),
+        };
+        request
+            .header("x-organization-id", "1")
+            .header("sec-fetch-site", "cross-site")
+    };
+
+    for score in [10, 30] {
+        let played = api("POST", "kills/me")
+            .token(token(&bo))
+            .json(json!({ "score": score }))
+            .await;
+        played.assert_ok().assert_header("x-marked", "yes");
+        assert_eq!(
+            played.header("set-cookie"),
+            None,
+            "no session, no CSRF cookie"
+        );
+        assert_eq!(played.json()["data"]["record"]["score"], json!(score));
+    }
+    let me = api("GET", "kills/me").token(token(&bo)).await;
+    me.assert_ok();
+    assert_eq!(me.header("set-cookie"), None);
+    assert_eq!(
+        me.json(),
+        json!({ "data": {
+            "rank": 1, "owner_id": bo.id, "name": "Bo", "score": 30, "subscore": 0,
+            "metadata": {}, "reached_at": me.json()["data"]["reached_at"],
+        } })
+    );
+    api("GET", "kills")
+        .token(token(&bo))
+        .await
+        .assert_ok()
+        .assert_json(json!({ "data": [{ "owner_id": bo.id, "score": 30 }], "page": 1 }));
+    api("GET", "kills/around-me?n=1")
+        .token(token(&bo))
+        .await
+        .assert_ok()
+        .assert_json(json!({ "data": [{ "rank": 1, "owner_id": bo.id }] }));
+
+    // Every refusal is JSON there, asked for or not.
+    let unknown = api("GET", "kills/me").token("game-token-999999").await;
+    unknown.assert_status(401);
+    assert_eq!(unknown.json()["message"], json!("Unauthenticated."));
+    api("POST", "nope/me")
+        .token(token(&bo))
+        .json(json!({ "score": 1 }))
+        .await
+        .assert_status(404)
+        .assert_json(json!({ "error": "unknown_board" }));
+    // A browser's session signs no one in there: the routes take a token only.
+    let browser = app.get(format!("/sign-in/{}", ada.id)).await;
+    browser.assert_ok();
+    api("POST", "kills/me")
+        .with_cookies_from(&browser)
+        .json(json!({ "score": 50 }))
+        .await
+        .assert_status(401);
+
+    // The web routes are there for browsers, and the servers' route has none of the app's
+    // middleware.
+    mine(app, "kills", json!({ "score": 20 }))
+        .acting_as(&ada)
+        .await
+        .assert_ok()
+        .assert_header("x-marked", "yes");
+    let server = app
+        .post("/leaderboards/kills/scores")
+        .header("accept", "application/json")
+        .header("x-organization-id", "1")
+        .token(SERVER_KEY)
+        .json(json!({ "player": ada.id, "score": 25 }))
+        .await;
+    server.assert_ok();
+    assert_eq!(server.header("x-marked"), None);
+    assert_eq!(
+        scores_on(&cluster, "kills").await,
+        [(ada.id.cast_signed(), 25), (bo.id.cast_signed(), 30)]
     );
 }
 
 #[cfg(feature = "organization")]
 mod organizations {
     use laravel_organization::OrganizationServiceProvider;
-    use laravel_organization::prelude::*;
 
     use super::*;
-
-    impl HasOrganizations for User {}
 
     #[tokio::test]
     async fn a_players_score_with_no_organization_current_is_refused_not_put_in_organization_0() {

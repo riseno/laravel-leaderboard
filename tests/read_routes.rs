@@ -21,6 +21,11 @@ fn app(url: &str) -> ApplicationBuilder {
         })
 }
 
+// With organizations, the routes' player is a laravel-organization user too; no organization is
+// current in these tests, so the reads are organization 0's.
+#[cfg(feature = "organization")]
+impl laravel_organization::HasOrganizations for User {}
+
 async fn served() -> Cluster {
     cluster_with(1, |url, _| app(url)).await
 }
@@ -83,6 +88,11 @@ async fn anyone_reads_the_top_a_page_at_a_time() {
     assert_eq!(first["data"][0], shown(&top[0], Some("Ada")));
     assert_eq!(first["data"][2], shown(&top[2], None), "not Ada's name");
     assert_eq!(first["data"].as_array().unwrap().len(), 4);
+    // An app's own route shows standings as the routes do.
+    let rendered = cluster
+        .on(0, async || Standing::to_json::<User>(&top).await.unwrap())
+        .await;
+    assert_eq!(rendered, first["data"]);
 
     // A number out of range is its nearest bound, and one that isn't a number the default...
     for (query, page, per_page, shows) in [
@@ -265,4 +275,22 @@ async fn the_routes_are_under_leaderboard_path() {
     get(&cluster, "/leaderboards/kills")
         .await
         .assert_status(404);
+}
+
+#[tokio::test]
+async fn the_top_starts_no_session_so_polling_it_writes_none() {
+    let cluster = served().await;
+    let top = get(&cluster, "/leaderboards/kills").await;
+    top.assert_ok();
+    // With organizations it stays in the web group, whose session IdentifyOrganization reads.
+    assert_eq!(
+        top.header("set-cookie").is_none(),
+        cfg!(not(feature = "organization")),
+        "{:?}",
+        top.header("set-cookie")
+    );
+    // The player's routes start one, for the app's session guard.
+    let me = get(&cluster, "/leaderboards/kills/me").await;
+    me.assert_status(401);
+    assert!(me.header("set-cookie").is_some());
 }

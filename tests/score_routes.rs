@@ -60,6 +60,17 @@ async fn server_organization(
     next.run(request).await
 }
 
+/// With organizations, the routes' player is a laravel-organization user, and the servers' route
+/// takes and the reads name only the current organization's members. The organization a test
+/// request names is a stand-in with no rows to be a member of, so every user is one here
+/// (`tests/organizations.rs` checks the real membership).
+#[cfg(feature = "organization")]
+impl laravel_organization::HasOrganizations for User {
+    async fn is_member_of<T: laravel_organization::Tenant>(&self, _: &T) -> laravel::Result<bool> {
+        Ok(true)
+    }
+}
+
 /// `n` servers whose rate limits are shared, in the database's cache table, as production's are.
 fn shared(url: &str) -> ApplicationBuilder {
     app(url)
@@ -583,8 +594,6 @@ mod organizations {
     use laravel_organization::{IdentifyOrganization, OrganizationServiceProvider};
 
     use super::*;
-
-    impl HasOrganizations for User {}
 
     /// Players' requests behind `IdentifyOrganization`, which the `X-Organization` header names.
     fn organized(url: &str) -> ApplicationBuilder {

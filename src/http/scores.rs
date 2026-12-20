@@ -1,8 +1,7 @@
 //! `POST {path}/{board}/me` for the signed-in player and `POST {path}/{board}/scores` for game
 //! servers.
 
-use laravel::auth::{Authenticatable, Authenticated};
-use laravel::container::Registrar;
+use laravel::auth::Authenticated;
 use laravel::http::{Json, Request};
 use laravel::rate_limit::{self, Limit};
 use laravel::routing::Params;
@@ -10,25 +9,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::{Choice, ConstantTimeEq};
 
-use crate::integrations::organization::current_organization;
+use super::Player;
+use crate::integrations::organization::{current_organization, in_current_organization};
 use crate::models::owner::{self, Owner};
 use crate::models::ranking;
 use crate::{Error, HasScores, Leaderboard, LeaderboardConfig, Submitted};
-
-/// The score routes for `M`: the player's in the `web` group, where the app's session guard signs
-/// the player in and a browser's request needs its CSRF token, and the servers' outside it, with
-/// no session or CSRF token, as a webhook is.
-pub(crate) fn register<M: HasScores + Authenticatable>(app: &mut Registrar) {
-    let path = app.config().section::<LeaderboardConfig>().path.clone();
-    let mine = format!("{path}/{{board}}/me");
-    app.routing().web(move |route| {
-        route.post(&mine, submit_mine::<M>);
-    });
-    let scores = format!("{path}/{{board}}/scores");
-    app.routing().routes(move |route| {
-        route.post(&scores, submit_from_server::<M>);
-    });
-}
 
 /// A score as a submission's body has it.
 #[laravel::input]
@@ -49,7 +34,7 @@ struct ServerScore {
 
 /// `POST {path}/{board}/me` `{score, subscore?, metadata?}`: the signed-in player's score, on a
 /// board that isn't authoritative, at `LEADERBOARD_PLAYER_SUBMITS_PER_MINUTE` per player and board.
-async fn submit_mine<M: HasScores + Authenticatable>(
+pub(super) async fn submit_mine<M: Player>(
     Params(board): Params<String>,
     Authenticated(player): Authenticated<M>,
     request: Request,
@@ -61,7 +46,7 @@ async fn submit_mine<M: HasScores + Authenticatable>(
     let config = LeaderboardConfig::current();
     organization_current(
         format!("POST {}/{{board}}/me", config.path),
-        "put laravel-organization's IdentifyOrganization in the web group, so a player's score goes to their organization's boards",
+        "put laravel-organization's IdentifyOrganization in front of the routes with .routes::<User>().middleware(IdentifyOrganization), so a player's score goes to their organization's boards",
     )?;
     let owner = Owner::of(&player);
     let limit = Limit::per_minute(config.player_submits_per_minute);
@@ -74,9 +59,10 @@ async fn submit_mine<M: HasScores + Authenticatable>(
 }
 
 /// `POST {path}/{board}/scores` `{player, score, subscore?, metadata?}`: a game server's score for
-/// the `M` whose key is `player`, on any board, with a key of `LEADERBOARD_SERVER_KEYS` as its
-/// bearer token, at `LEADERBOARD_SERVER_SUBMITS_PER_MINUTE` per key.
-async fn submit_from_server<M: HasScores + Authenticatable>(
+/// the `M` whose key is `player`, and with organizations a member of the current one, on any
+/// board, with a key of `LEADERBOARD_SERVER_KEYS` as its bearer token, at
+/// `LEADERBOARD_SERVER_SUBMITS_PER_MINUTE` per key.
+pub(super) async fn submit_from_server<M: Player>(
     Params(board): Params<String>,
     request: Request,
 ) -> laravel::Result<Json<Value>> {
@@ -95,16 +81,25 @@ async fn submit_from_server<M: HasScores + Authenticatable>(
         subscore,
         metadata,
     } = request.parse()?;
-    let Some(owner) = owner::find::<M>(player).await? else {
-        return Err(Error::invalid(
-            "We can't find that player.",
-            format!(
-                "POST {}/{board}/scores got the player {player}, which no row of {} has: send the key of one",
-                config.path,
-                M::META.table
-            ),
-        )
-        .into());
+    // Another organization's player is refused as a missing one, so a key can't probe ids.
+    let owner = match owner::find::<M>(player).await? {
+        Some(owner) if in_current_organization(&owner).await? => owner,
+        _ => {
+            return Err(Error::invalid(
+                "We can't find that player.",
+                format!(
+                    "POST {}/{board}/scores got the player {player}, which no row of {} has{}: send the key of one",
+                    config.path,
+                    M::META.table,
+                    if cfg!(feature = "organization") {
+                        " among the current organization's members"
+                    } else {
+                        ""
+                    }
+                ),
+            )
+            .into());
+        }
     };
     let score = Score {
         score,

@@ -19,6 +19,35 @@ pub(crate) const fn current_organization() -> i64 {
     0
 }
 
+/// What the routes need of their player, and [`Standing::to_json`](crate::Standing::to_json) of
+/// the owners it names: with the `organization` feature, laravel-organization's
+/// `HasOrganizations`, so only the current organization's members are taken or named.
+#[cfg(feature = "organization")]
+pub use laravel_organization::HasOrganizations as Member;
+
+/// What the routes need of their player, and [`Standing::to_json`](crate::Standing::to_json) of
+/// the owners it names: nothing without the `organization` feature, so every model is one.
+#[cfg(not(feature = "organization"))]
+pub trait Member {}
+
+#[cfg(not(feature = "organization"))]
+impl<M> Member for M {}
+
+/// Whether `owner` is a member of the current organization, or there's none current.
+#[cfg(feature = "organization")]
+pub(crate) async fn in_current_organization<M: Member>(owner: &M) -> laravel::Result<bool> {
+    match laravel_organization::Organization::current() {
+        Some(organization) => owner.is_member_of(&organization).await,
+        None => Ok(true),
+    }
+}
+
+/// `true`: without the `organization` feature every owner is in the only set of boards.
+#[cfg(not(feature = "organization"))]
+pub(crate) async fn in_current_organization<M>(_: &M) -> laravel::Result<bool> {
+    Ok(true)
+}
+
 /// Runs `write`, an upsert or `insert_or_ignore` that names its organization itself, past
 /// laravel-organization's guard, which refuses every upsert as one that could change another
 /// organization's rows. The unique keys start with `organization_id`, so these can't.

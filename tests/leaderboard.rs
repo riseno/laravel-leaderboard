@@ -167,13 +167,18 @@ async fn a_season_from_its_first_score_to_the_prune() {
             ];
             #[cfg(feature = "organization")]
             {
+                use laravel_organization::{Role, Tenant};
+
                 let owner_id = id(&players[0]);
-                laravel::model::create!(laravel_organization::Organization {
+                let bow = laravel::model::create!(laravel_organization::Organization {
                     name: "Bow",
                     owner_id
                 })
                 .await
                 .unwrap();
+                for player in &players[1..] {
+                    bow.add_member(player, Role::Member).await.unwrap();
+                }
             }
             players
         })

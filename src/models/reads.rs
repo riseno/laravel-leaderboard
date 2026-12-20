@@ -6,7 +6,9 @@ use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 
 use laravel::db::{self, col};
+use serde_json::{Value, json};
 
+use crate::integrations::organization::{Member, in_current_organization};
 use crate::models::leaderboard::Resolved;
 use crate::models::owner::Owner;
 use crate::models::ranking::{self, ordered};
@@ -258,6 +260,59 @@ impl Standing {
         Ok(owners
             .into_iter()
             .map(|owner| (M::META.key.get(&owner).to_i64(), owner))
+            .collect())
+    }
+
+    /// `standings` as the routes show them, a JSON array of `{rank, owner_id, name, score,
+    /// subscore, metadata, reached_at}`: `name` is the `M`'s
+    /// [`leaderboard_name`](HasScores::leaderboard_name), read as [`owners`](Self::owners) reads
+    /// them, and `null` for another kind of owner, a deleted one, or with the `organization`
+    /// feature one that isn't a member of the current organization (`M` is laravel-organization's
+    /// `HasOrganizations` then). For a route of the app's own, such as a friends-only board:
+    ///
+    /// ```no_run
+    /// # use laravel::model::model;
+    /// use laravel::http::Json;
+    /// use laravel_leaderboard::prelude::*;
+    /// use serde_json::{Value, json};
+    ///
+    /// # #[model] pub struct User { pub id: u64, pub name: String }
+    /// # impl HasScores for User {}
+    /// # #[cfg(feature = "organization")] impl laravel_organization::HasOrganizations for User {}
+    /// async fn friends(user: User, friends: Vec<u64>) -> laravel::Result<Json<Value>> {
+    ///     let top = Leaderboard::of("weekly-kills").only::<User>(friends).top(50).await?;
+    ///     Ok(Json(json!({ "data": Standing::to_json::<User>(&top).await? })))
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// When the database can't be read.
+    pub async fn to_json<M: HasScores + Member>(standings: &[Self]) -> laravel::Result<Value> {
+        let mut names = HashMap::new();
+        for (id, owner) in Self::owners::<M>(standings).await? {
+            // ponytail: a membership read per owner with organizations; one for the page if
+            // laravel-organization gets a read of several members.
+            if let Some(name) = owner.leaderboard_name()
+                && in_current_organization(&owner).await?
+            {
+                names.insert(id, name);
+            }
+        }
+        Ok(standings
+            .iter()
+            .map(|Self { rank, record }| {
+                let named = record.owner_type == M::META.table;
+                json!({
+                    "rank": rank,
+                    "owner_id": record.owner_id,
+                    "name": named.then(|| names.get(&record.owner_id)).flatten(),
+                    "score": record.score,
+                    "subscore": record.subscore,
+                    "metadata": record.metadata,
+                    "reached_at": record.reached_at,
+                })
+            })
             .collect())
     }
 }

@@ -13,7 +13,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use laravel::auth::{Authenticatable, RememberToken};
+use laravel::auth::{Authenticatable, RememberToken, RequestGuard};
 use laravel::db;
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
@@ -43,6 +43,25 @@ pub struct User {
 impl HasScores for User {
     fn leaderboard_name(&self) -> Option<String> {
         Some(self.name.clone())
+    }
+}
+
+/// The app's own guard for game clients, which signs a player in by their bearer token. Here a
+/// token is `game-token-{id}`; an app looks up a hash of a token it issued.
+pub struct GameTokens;
+
+impl RequestGuard for GameTokens {
+    type User = User;
+
+    async fn user(&self, request: &laravel::http::Request) -> laravel::Result<Option<User>> {
+        let id = request
+            .bearer_token()
+            .and_then(|token| token.strip_prefix("game-token-"))
+            .and_then(|id| id.parse::<u64>().ok());
+        match id {
+            Some(id) => User::query().filter(User::id.eq(id)).first().await,
+            None => Ok(None),
+        }
     }
 }
 

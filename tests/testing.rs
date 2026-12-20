@@ -1,5 +1,5 @@
 //! The assertions for an app's tests: each passes on what the board has in its current period and
-//! organization, and panics saying what it found.
+//! organization, and panics saying where the test asked and what it found.
 
 mod common;
 
@@ -25,6 +25,14 @@ async fn panic_of(
     })
 }
 
+/// `message` without the place it starts with, which must be in this file: the assertions name
+/// the test's line, not the package's.
+fn here(message: String) -> String {
+    let (asked, said) = message.split_once(": ").expect("where the test asked");
+    assert!(asked.starts_with(concat!(file!(), ":")), "{message}");
+    said.to_owned()
+}
+
 #[tokio::test]
 async fn assert_score_passes_on_the_score_and_says_what_it_found_otherwise() {
     let cluster = cluster(1).await;
@@ -41,29 +49,32 @@ async fn assert_score_passes_on_the_score_and_says_what_it_found_otherwise() {
     assert_eq!(panic_of(&cluster, check).await, None);
 
     let other = ada.clone();
+    let line = line!() + 1;
     let check = Box::pin(async move { assert_score(&other, "kills", 120).await });
+    let message = panic_of(&cluster, check).await.unwrap();
+    assert!(
+        message.starts_with(&format!("{}:{line}:", file!())),
+        "{message}"
+    );
     assert_eq!(
-        panic_of(&cluster, check).await.unwrap(),
+        here(message),
         format!(
-            r#"users {} on "kills" in all has the score 90, not 120"#,
+            r#"users {} on "kills" in its only period has the score 90, not 120"#,
             ada.id
         )
     );
     let none = bo.clone();
     let check = Box::pin(async move { assert_score(&none, "kills", 10).await });
     assert_eq!(
-        panic_of(&cluster, check).await.unwrap(),
+        here(panic_of(&cluster, check).await.unwrap()),
         format!(
-            r#"users {} on "kills" in all has no record, so no score of 10"#,
+            r#"users {} on "kills" in its only period has no record, so no score of 10"#,
             bo.id
         )
     );
     let check = Box::pin(async move { assert_score(&bo, "nope", 10).await });
     assert!(
-        panic_of(&cluster, check)
-            .await
-            .unwrap()
-            .starts_with(r#"No board is named "nope""#)
+        here(panic_of(&cluster, check).await.unwrap()).starts_with(r#"No board is named "nope""#)
     );
 }
 
@@ -97,9 +108,9 @@ async fn assert_rank_passes_on_the_rank_and_says_what_it_found_otherwise() {
     let wrong = bo.clone();
     let check = Box::pin(async move { assert_rank(&wrong, "kills", 1).await });
     assert_eq!(
-        panic_of(&cluster, check).await.unwrap(),
+        here(panic_of(&cluster, check).await.unwrap()),
         format!(
-            r#"users {} on "kills" in all ranks 3 with 50, not 1"#,
+            r#"users {} on "kills" in its only period ranks 3 with 50, not 1"#,
             bo.id
         )
     );
@@ -108,7 +119,7 @@ async fn assert_rank_passes_on_the_rank_and_says_what_it_found_otherwise() {
         panic_of(&cluster, check)
             .await
             .unwrap()
-            .ends_with(r#"on "kills" in all has no record, so no rank of 4"#)
+            .ends_with(r#"on "kills" in its only period has no record, so no rank of 4"#)
     );
 }
 
@@ -128,9 +139,9 @@ async fn assert_not_ranked_passes_without_a_record_and_says_the_score_otherwise(
     let ranked = ada.clone();
     let check = Box::pin(async move { assert_not_ranked(&ranked, "kills").await });
     assert_eq!(
-        panic_of(&cluster, check).await.unwrap(),
+        here(panic_of(&cluster, check).await.unwrap()),
         format!(
-            r#"users {} on "kills" in all has a record, with the score 90"#,
+            r#"users {} on "kills" in its only period has a record, with the score 90"#,
             ada.id
         )
     );

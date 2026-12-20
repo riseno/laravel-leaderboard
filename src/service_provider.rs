@@ -1,21 +1,23 @@
 use std::fmt;
 use std::sync::Arc;
 
-use laravel::auth::Authenticatable;
+use laravel::auth::{Authenticatable, RequestGuard};
 use laravel::config::{Config, Env, Section};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
-use laravel::http::{IntoResponse, Json};
+use laravel::http::{IntoMiddleware, IntoResponse, Json, MiddlewareGroup};
 use laravel::time::ExactDuration;
 
+use crate::integrations::organization::Member;
 use crate::models::board::Boards;
 use crate::models::period::Written;
 use crate::{Board, Error, HasScores};
 
 laravel::db::migrations!(pub(crate) fn migrations = "database/migrations");
 
-/// What `routes::<M>()` registers, once the owner model is known.
-type Routes = Arc<dyn Fn(&mut Registrar) + Send + Sync>;
+/// What `routes::<M>()` or `tokens::<G>()` registers once the player's model is known, behind the
+/// [`middleware`](LeaderboardServiceProvider::middleware) given.
+type Routes = Arc<dyn Fn(&mut Registrar, &MiddlewareGroup) + Send + Sync>;
 
 /// Registers leaderboards: the `leaderboard_*` migrations, the boards, `leaderboard:end-periods`
 /// every minute and `leaderboard:prune` daily, each on one server, and the HTTP routes if it has
@@ -40,6 +42,8 @@ type Routes = Arc<dyn Fn(&mut Registrar) + Send + Sync>;
 pub struct LeaderboardServiceProvider {
     boards: Vec<Board>,
     routes: Option<Routes>,
+    tokens: Option<Routes>,
+    middleware: MiddlewareGroup,
 }
 
 impl LeaderboardServiceProvider {
@@ -71,7 +75,10 @@ impl LeaderboardServiceProvider {
     /// Register the HTTP routes under `LEADERBOARD_PATH`, for the owner model `M`, the app's
     /// user, whose signed-in user is the player through the app's own guard: every board's top,
     /// the player's standing, the players around them and the player's score, and the game
-    /// servers' score route, which takes a key of `LEADERBOARD_SERVER_KEYS`.
+    /// servers' score route, which takes a key of `LEADERBOARD_SERVER_KEYS`. With the
+    /// `organization` feature, `M` is also laravel-organization's `HasOrganizations`: the
+    /// servers' route takes only a member of the current organization as the player, and the
+    /// reads name only its members.
     ///
     /// ```no_run
     /// # use laravel::auth::{Authenticatable, RememberToken};
@@ -89,6 +96,8 @@ impl LeaderboardServiceProvider {
     /// #     #[serde(skip)]
     /// #     pub remember_token: Option<RememberToken>,
     /// # }
+    /// # #[cfg(feature = "organization")]
+    /// # impl laravel_organization::HasOrganizations for User {}
     /// impl HasScores for User {}
     ///
     /// let provider = LeaderboardServiceProvider::new()
@@ -96,8 +105,92 @@ impl LeaderboardServiceProvider {
     ///     .routes::<User>();
     /// ```
     #[must_use]
-    pub fn routes<M: HasScores + Authenticatable>(mut self) -> Self {
+    pub fn routes<M: HasScores + Authenticatable + Member>(mut self) -> Self {
         self.routes = Some(Arc::new(crate::http::register::<M>));
+        self
+    }
+
+    /// Register the top and the player's routes again for game clients that sign in with a
+    /// bearer token, in the `api` group, as Laravel's API routes are: under its `/api` prefix
+    /// (`/api/leaderboards/{board}/me`), with no session, no cookie and no CSRF token, each
+    /// behind `Authenticate::via::<G>()`, your guard `G`, whose user is the player. Refusals are
+    /// always JSON there. Register `G` as a service, and keep [`routes`](Self::routes) for
+    /// browsers and game servers.
+    ///
+    /// ```no_run
+    /// # use laravel::auth::{Authenticatable, RememberToken};
+    /// # use laravel::hash::PasswordHash;
+    /// # use laravel::model::model;
+    /// # #[model]
+    /// # #[derive(Authenticatable)]
+    /// # pub struct User { pub id: u64, pub email: String, #[serde(skip)] pub password: PasswordHash, #[serde(skip)] pub remember_token: Option<RememberToken> }
+    /// # #[cfg(feature = "organization")]
+    /// # impl laravel_organization::HasOrganizations for User {}
+    /// # impl laravel_leaderboard::HasScores for User {}
+    /// use laravel::Application;
+    /// use laravel::auth::RequestGuard;
+    /// use laravel::http::Request;
+    /// use laravel_leaderboard::prelude::*;
+    ///
+    /// /// The player whose token this is, as your app issued and stores it.
+    /// pub struct GameTokens;
+    ///
+    /// impl RequestGuard for GameTokens {
+    ///     type User = User;
+    ///
+    ///     async fn user(&self, request: &Request) -> laravel::Result<Option<User>> {
+    ///         # let _ = request;
+    ///         // look up a hash of request.bearer_token()
+    ///         # Ok(None)
+    ///     }
+    /// }
+    ///
+    /// Application::configure()
+    ///     .with_services(|app| {
+    ///         app.instance(GameTokens);
+    ///     })
+    ///     .with_providers(|providers| {
+    ///         providers.add(
+    ///             LeaderboardServiceProvider::new()
+    ///                 .board(Leaderboard::define("weekly-kills"))
+    ///                 .routes::<User>()
+    ///                 .tokens::<GameTokens>(),
+    ///         );
+    ///     });
+    /// ```
+    #[must_use]
+    pub fn tokens<G: RequestGuard<User: HasScores + Member>>(mut self) -> Self {
+        self.tokens = Some(Arc::new(crate::http::register_tokens::<G>));
+        self
+    }
+
+    /// Put `middleware` in front of the top and the player's routes, both
+    /// [`routes`](Self::routes)' and [`tokens`](Self::tokens)', after the guard on the latter;
+    /// never in front of the game servers' route. Call it again to add more, as Laravel's
+    /// `Route::middleware` takes several. With organizations, laravel-organization's
+    /// `IdentifyOrganization` goes here, so the app's other pages don't need a member.
+    ///
+    /// ```no_run
+    /// # use laravel::auth::{Authenticatable, RememberToken};
+    /// # use laravel::hash::PasswordHash;
+    /// # use laravel::model::model;
+    /// # #[model]
+    /// # #[derive(Authenticatable)]
+    /// # pub struct User { pub id: u64, pub email: String, #[serde(skip)] pub password: PasswordHash, #[serde(skip)] pub remember_token: Option<RememberToken> }
+    /// # #[cfg(feature = "organization")]
+    /// # impl laravel_organization::HasOrganizations for User {}
+    /// # impl laravel_leaderboard::HasScores for User {}
+    /// use laravel::http::middleware::Throttle;
+    /// use laravel_leaderboard::prelude::*;
+    ///
+    /// let provider = LeaderboardServiceProvider::new()
+    ///     .board(Leaderboard::define("weekly-kills"))
+    ///     .routes::<User>()
+    ///     .middleware(Throttle::per_minute(120));
+    /// ```
+    #[must_use]
+    pub fn middleware(mut self, middleware: impl IntoMiddleware) -> Self {
+        self.middleware.append(middleware);
         self
     }
 }
@@ -108,7 +201,8 @@ impl fmt::Debug for LeaderboardServiceProvider {
             .debug_struct("LeaderboardServiceProvider")
             .field("boards", &self.boards)
             .field("routes", &self.routes.is_some())
-            .finish()
+            .field("tokens", &self.tokens.is_some())
+            .finish_non_exhaustive()
     }
 }
 
@@ -135,8 +229,8 @@ impl ServiceProvider for LeaderboardServiceProvider {
                 .then(|| (status, Json(refusal.body())).into_response())
         });
         crate::console::register(app);
-        if let Some(routes) = &self.routes {
-            routes(app);
+        for routes in self.routes.iter().chain(&self.tokens) {
+            routes(app, &self.middleware);
         }
     }
 

@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-0.1.0, the first version: leaderboards for Laravel Rust 0.3, on SQLite, PostgreSQL and MySQL,
-safe on any number of servers. The [README](README.md) shows each part and
+0.1.0, the first version: leaderboards for Laravel Rust 0.3 (pin a new `laravel new` app's
+`laravel-rust` to `=0.3.0`), on SQLite, PostgreSQL and MySQL, safe on any number of servers. The [README](README.md) shows each part and
 [docs/api.md](docs/api.md) lists every item.
 
 - Boards defined in code on `LeaderboardServiceProvider`: descending or ascending, keeping the
@@ -16,17 +16,24 @@ safe on any number of servers. The [README](README.md) shows each part and
   user or a team.
 - Reads: `top(n).page(p)`, `rank_of`, `around`, `count` and `only::<M>(ids)` for friends, in one
   total order (score, subscore, who reached it first), so no two records share a rank;
-  `Standing::owners` loads a page's owners in one query.
+  `Standing::owners` loads a page's owners in one query, and `Standing::to_json` shows standings
+  as the routes do, for an app's own routes such as a friends-only board.
 - Seasons: periods keyed by their start, `previous()`, `period(key)`, `periods()` and
   `next_reset()`; `leaderboard:end-periods` sends `PeriodEnded` with the top `winners` once a
   period's end is a grace past, at least once, claimed in the database and retried after a
   listener's error, with `event.key(..)` for prizes paid once; `leaderboard:prune` deletes the
   announced periods past a board's `keep_periods(n)`.
-- Optional routes with `.routes::<User>()`: the top for anyone, the signed-in player's standing,
-  the players around them and their own score, and a game servers' score route that takes a key
-  of `LEADERBOARD_SERVER_KEYS` in constant time; both submissions rate-limited. The README's
-  "Game clients with tokens" signs bearer-token game clients in while browsers keep CSRF.
+- Optional routes with `.routes::<User>()`: the top for anyone, in no group so polling it starts
+  no session, the signed-in player's standing, the players around them and their own score, and a
+  game servers' score route that takes a key of `LEADERBOARD_SERVER_KEYS` in constant time; both
+  submissions rate-limited. `.tokens::<GameTokens>()` registers the top and the player's routes
+  again in the `api` group for game clients with a bearer token, with no session and no CSRF
+  token, and `.middleware(..)` puts route middleware in front of the top and the player's routes.
+  The README's "Game clients with tokens" also signs bearer-token clients in on the `web` routes,
+  those that keep cookies too, while browsers keep CSRF.
 - Feature `organization`: boards per laravel-organization organization, behind its guard; both
-  score routes refuse to write when no organization is current.
-- `laravel_leaderboard::testing` assertions and `end_periods()`, and errors with a status, a
-  player's message and a JSON body.
+  score routes refuse to write when no organization is current; the servers' route takes only a
+  member of the current organization as its player, and the reads name only members.
+- `laravel_leaderboard::testing` assertions, naming the test's line, and `end_periods()`; errors
+  with a status, a player's message and a JSON body, `SubscoreOutOfRange` with the subscore and its
+  bounds.

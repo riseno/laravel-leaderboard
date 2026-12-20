@@ -31,9 +31,14 @@ an example: `cargo doc --open --all-features --features laravel/database-sqlite`
 LeaderboardServiceProvider::new()            // migrations, boards, commands, error rendering, the boot check
     .board(Board)                            // boot refuses two of one name
     .routes::<M: HasScores + Authenticatable>()   // the HTTP routes, with the signed-in M as the player
+    .tokens::<G: RequestGuard>()             // the top and the player's routes again for G's users, in the api group
+    .middleware(impl IntoMiddleware)         // in front of the top and the player's routes, not the servers'
 
 Leaderboard::define(name) -> Board
 ```
+
+With `organization`, `.routes::<M>()`'s `M` and `.tokens::<G>()`'s `G::User` are laravel-organization's
+`HasOrganizations` too.
 
 | `Board` method | Default | What it does |
 | --- | --- | --- |
@@ -75,6 +80,7 @@ pub trait HasScores: Model<Key: OwnerKey> {
 OwnerKey: i64, u64                                          // sealed; .to_i64()
 record.owner::<M>() -> Option<M>                            // None for another kind of owner, or a deleted one
 Standing::owners::<M>(&[Standing]) -> HashMap<i64, M>       // one query, by owner_id
+Standing::to_json::<M>(&[Standing]) -> serde_json::Value    // as the routes show them, names from owners
 ```
 
 A record's owner is the model's table (`owner_type`) and key (`owner_id`), so one board can rank
@@ -99,9 +105,9 @@ Submitted { record: Record, changed: bool }
 - The submission goes to the board's current period, by its schedule and the app's clock.
 - It is one upsert in a transaction that reads the record back while it holds the row's lock.
 - Refused, writing nothing: a score outside the bounds (`ScoreOutOfRange`); a subscore outside
-  its bounds, metadata over 4,096 bytes of JSON, a handle of a past period, `i64::MIN` on a board
-  that decrements, or a total that would add up past `i64` (`Invalid`, naming the limit); an
-  unknown board (`UnknownBoard`).
+  its bounds (`SubscoreOutOfRange`); metadata over 4,096 bytes of JSON, a handle of a past period,
+  `i64::MIN` on a board that decrements, or a total that would add up past `i64` (`Invalid`,
+  naming the limit); an unknown board (`UnknownBoard`).
 - `metadata` is `{}` without one; `subscore` is 0.
 
 ## Reading
@@ -164,7 +170,10 @@ Registered and scheduled by the provider, each with `on_one_runner()`.
 ## HTTP routes
 
 With `.routes::<M>()`, under `LEADERBOARD_PATH`. The player's routes are in the `web` group (the
-app's session guard, CSRF on `POST`); the servers' is in none (no session, no CSRF).
+app's session guard, CSRF on `POST`); the top and the servers' route are in none (no session, no
+CSRF), and with `organization` the top is in `web`, for `IdentifyOrganization`. A refusal is JSON
+when the request asks for it (`Accept: application/json`), an error page otherwise.
+`.middleware(..)` goes in front of the top and the player's routes.
 
 | Route | Who | Answers |
 | --- | --- | --- |
@@ -180,21 +189,36 @@ app's session guard, CSRF on `POST`); the servers' is in none (no session, no CS
   `leaderboard_name()` of the page's `M`s (one query), `null` for another kind of owner.
 - `rank` in a submission's answer is the record's rank in its period.
 - The player's `POST`, refused in order: `401`, `404 unknown_board`, `403 authoritative_board`, with
-  `organization` `500 leaderboard_misconfigured` when no organization is current, `429` past
+  `organization` a `500` when no organization is current, `429` past
   `LEADERBOARD_PLAYER_SUBMITS_PER_MINUTE` per player and board (with `Retry-After`), `422` for a
   body of the wrong type (`errors.<field>`), then `submit`'s refusals.
 - The servers' `POST`, refused in order: `401 unknown_server_key` (a key compared whole, in
-  constant time, with every key; one answer whatever's wrong), with `organization` `500
-  leaderboard_misconfigured` when no organization is current, `429` past
-  `LEADERBOARD_SERVER_SUBMITS_PER_MINUTE` per key (the limiter's key is the key's SHA-256),
-  `422` for a body of the wrong type, `422 invalid_leaderboard_input` for a `player` that isn't
-  an `M`'s key, then `submit`'s refusals (`404 unknown_board` first). It writes authoritative
-  boards too. A server sends `Accept: application/json` for JSON refusals.
+  constant time, with every key; one answer whatever's wrong), with `organization` a `500` when
+  no organization is current, `429` past `LEADERBOARD_SERVER_SUBMITS_PER_MINUTE` per key (the
+  limiter's key is the key's SHA-256), `422` for a body of the wrong type,
+  `422 invalid_leaderboard_input` for a `player` that isn't an `M`'s key, or with `organization`
+  a member of the current organization, then `submit`'s refusals (`404 unknown_board` first).
+  It writes authoritative boards too. A server sends `Accept: application/json` for JSON
+  refusals.
 - The limits are counted in the app's cache store, which the servers must share
   (`CACHE_STORE=database` or `redis`; the default, `memory`, counts per server).
 - The top is public: every standing's `owner_id`, `name` and `metadata` are anyone's to read.
-- A game client with a bearer token: the README's "Game clients with tokens" middleware, in the
-  `web` group in place of `PreventRequestForgery`.
+- `name` with `organization`: only for members of the current organization; the servers' route
+  refuses another organization's `player` as one no row has.
+
+With `.tokens::<G>()`, again in the `api` group, under its prefix (`/api{path}`): no session, no
+cookie, no CSRF token, every refusal JSON, each behind `Authenticate::via::<G>()` and then
+`.middleware(..)`.
+
+| Route | Who | Answers |
+| --- | --- | --- |
+| `GET /api{path}/{board}?page=&per_page=&period=` | a `G` user | as `GET {path}/{board}` |
+| `GET /api{path}/{board}/me?period=` | a `G` user | as `GET {path}/{board}/me` |
+| `GET /api{path}/{board}/around-me?n=&period=` | a `G` user | as `GET {path}/{board}/around-me` |
+| `POST /api{path}/{board}/me` | a `G` user | as `POST {path}/{board}/me`, the same limit |
+
+On the `web` routes, a game client with a bearer token needs the README's "Game clients with
+tokens" middleware in place of `PreventRequestForgery`.
 
 ## Testing your app
 
@@ -207,8 +231,10 @@ assert_not_ranked(&M, board)
 end_periods()                       // runs leaderboard:end-periods now, past the grace
 ```
 
-The assertions read the current period in the current organization and panic saying what they
-found. `end_periods` panics with a listener's error, and doesn't skip a backoff.
+The assertions read the current period in the current organization and panic saying where the
+test asked (`tests/players.rs:12:5: ..`) and what they found. `end_periods` panics with a
+listener's error, and doesn't skip a backoff. Test a game client with `.token(..)` alone: the test
+client's `acting_as` passes `Authenticate::via::<G>()` whatever `G` says.
 
 ## Organizations
 
@@ -218,8 +244,11 @@ With `organization`, records and periods belong to the current laravel-organizat
 `Record::scoped()` and `LeaderboardPeriod::scoped()`. The package's upserts name their
 organization and pass the guard's opt-out, as their unique keys start with `organization_id`.
 
-- The routes write and read in the request's current organization. Both score routes refuse
-  with `500 leaderboard_misconfigured` when none is current, rather than writing outside one.
+- The routes write and read in the request's current organization: `.middleware(IdentifyOrganization)`.
+  Both score routes refuse with a `500` when none is current, rather than writing outside one.
+- `.routes::<M>()` needs `M: HasOrganizations`: the servers' route takes only a member of the
+  current organization as `player` (else the `422` of a missing one), and the reads name only
+  members (`name: null` otherwise), each checked with `is_member_of`.
 - A server key isn't an organization's: the servers' route writes to whichever organization the
   app's middleware makes current, so that middleware takes it from the key, never from the
   request.
@@ -237,13 +266,16 @@ organization and pass the guard's opt-out, as their unique keys start with `orga
 | --- | --- | --- | --- |
 | `UnknownBoard { board }` | 404 | `unknown_board`, `is_unknown_board` | no board has the name |
 | `ScoreOutOfRange { score, min, max }` | 422 | `score_out_of_range`, `is_score_out_of_range` | a submission outside the bounds |
+| `SubscoreOutOfRange { subscore, min, max }` | 422 | `subscore_out_of_range`, `is_subscore_out_of_range` | a subscore outside the subscore bounds |
 | `AuthoritativeBoard { board }` | 403 | `authoritative_board`, `is_authoritative_board` | a player submits to an authoritative board |
 | `NotRanked` | 404 | `not_ranked`, `is_not_ranked` | the `me` route without a record |
 | `UnknownServerKey` | 401 | `unknown_server_key`, `is_unknown_server_key` | the servers' route without a valid key |
-| `Invalid { reason, message }` | 422 | `invalid_leaderboard_input`, `is_invalid_leaderboard_input` | an argument the call can't take, such as a subscore out of bounds or a total past `i64` |
+| `Invalid { reason, message }` | 422 | `invalid_leaderboard_input`, `is_invalid_leaderboard_input` | an argument the call can't take, such as a total past `i64` |
 | `Config { setting, message }` | 500 | `leaderboard_misconfigured`, `is_leaderboard_misconfigured` | a setting or board that can't work |
 
-A JSON request refused with a 4xx gets `{"message": .., "error": .., ..fields}`.
+A JSON request refused with a 4xx gets `{"message": .., "error": .., ..fields}`. A 5xx, a
+`Config`, is Laravel's `Server Error` with no code: the developer's message goes to the log, and to
+the error page with `APP_DEBUG`.
 
 ## Tables
 
