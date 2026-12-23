@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.0
+
+Released on 2026-12-23, for `laravel-rust` 0.5.0 and, with the `organization` feature,
+laravel-organization 0.5. 0.1 is for Laravel Rust 0.4.
+
+- Builds on `laravel-rust =0.5.0`. Forced changes: none. No code changed and the public API is the
+  same as 0.1.1.
+- Laravel Rust 0.5 runs a write outside a transaction again if the connection drops. The writes
+  here outside a transaction are `leaderboard:end-periods`' and `leaderboard:prune`'s:
+  - the claim of a period (`attempts + 1` and a lease) repeated after its first run committed finds
+    the lease held, counts no claim, and the period is tried again once the lease (60 s) ends, with
+    its `attempts` one higher than the tries made;
+  - the `announced_at`, backoff and `last_error` updates, the deletes of `prune` and the period
+    row's `insert_or_ignore` give the same row when they repeat.
+
+  Submissions run in a transaction, and the records upsert and the `once` keys' unique index make
+  a repeat harmless.
+- The package doesn't key anything on `request.ip()`, so IPv6 `/64` rate limits change nothing.
+
 ## 0.1.1
 
 Released on 2026-12-20, for `laravel-rust` 0.4.0.
