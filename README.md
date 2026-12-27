@@ -8,7 +8,7 @@ friends-only boards, and seasons that reset on a schedule, with the past ones ke
 ## At a glance
 
 ```toml
-laravel-leaderboard = "0.2"   # features: organization
+laravel-leaderboard = "0.3"   # features: organization
 ```
 
 ```rust,no_run
@@ -54,12 +54,12 @@ Every type, method, error, setting and table is in the [reference](docs/api.md).
 
 ## Install
 
-It needs Laravel Rust 0.5, which `laravel new` makes an app on (0.1 is for Laravel Rust 0.4). Add the
-package next to the app's `laravel-rust` line:
+It needs Laravel Rust 0.7, which `laravel new` makes an app on (0.2 is for Laravel Rust 0.5 and 0.1
+for Laravel Rust 0.4). Add the package next to the app's `laravel-rust` line:
 
 ```toml
 [dependencies]
-laravel-leaderboard = "0.2"
+laravel-leaderboard = "0.3"
 # boards per laravel-organization organization: features = ["organization"]
 ```
 

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.0
+
+Released on 2026-12-27, for `laravel-rust` 0.7.0 and, with the `organization` feature,
+laravel-organization 0.6. 0.2 is for Laravel Rust 0.5.
+
+- Builds on `laravel-rust =0.7.0`. Forced changes: none. No code changed and the public API and
+  tables are the same as 0.2.0.
+
+Upgrading: move your app to Laravel Rust 0.7, following its
+[upgrade guide](https://github.com/laravel/rust/blob/v0.7.0/docs/upgrade.md) for 0.6 and 0.7, and to
+laravel-organization 0.6 if you use it.
+
 ## 0.2.0
 
 Released on 2026-12-23, for `laravel-rust` 0.5.0 and, with the `organization` feature,
